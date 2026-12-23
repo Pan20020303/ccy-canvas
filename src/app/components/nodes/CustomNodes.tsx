@@ -85,6 +85,7 @@ import { toRenderableMediaUrl, extractOriginalMediaUrl, isProxyMediaUrl, getRefe
 import { uploadFileWithProgress } from '../../api/projects';
 import { downloadMediaFile } from '../../media-download';
 import { rememberMediaDims, resolveMediaDims } from '../../media-dims';
+import { isOriginalImageResponse } from '../../media-measurement';
 import { renderMarkdown } from '../../markdown';
 import { copyTextToClipboard, copyWithToast } from '../../clipboard';
 import { AssetPickerModal, type PickedAsset } from '../AssetPickerModal';
@@ -5867,8 +5868,10 @@ export const ReferenceImageNode = ({ id, data: rawData, selected }: any) => {
   const displayName = getReferenceDisplayName(data);
   const updateNodeData = useStore((state) => state.updateNodeData);
   const mediaDims = resolveMediaDims(data);
+  const [tileAspect, setTileAspect] = useState<{ source: string; ratio: number } | null>(null);
+  const previewAspect = tileAspect && tileAspect.source === data.url ? tileAspect.ratio : null;
   const resolutionLabel = formatMediaResolution(mediaDims?.w, mediaDims?.h);
-  const mediaBox = mediaDims ? mediaBoxFromAspect(mediaDims.w / mediaDims.h) : null;
+  const mediaBox = mediaDims ? mediaBoxFromAspect(mediaDims.w / mediaDims.h) : previewAspect ? mediaBoxFromAspect(previewAspect) : null;
   const isPanorama = isLikelyPanoramaData(data);
   // 宫格切片:去 chrome(无标题、直角),让同组切片能边贴边无缝拼回原图。
   const isSlice = Boolean(data.sliceGrid);
@@ -5914,6 +5917,8 @@ export const ReferenceImageNode = ({ id, data: rawData, selected }: any) => {
             onLoad={(event) => {
               const { naturalWidth, naturalHeight } = event.currentTarget;
               if (naturalWidth && naturalHeight) {
+                setTileAspect({ source: data.url, ratio: naturalWidth / naturalHeight });
+                if (!isOriginalImageResponse(data.url, event.currentTarget.currentSrc || event.currentTarget.src)) return;
                 rememberMediaDims(data.url, naturalWidth, naturalHeight);
                 if (data.mediaWidth !== naturalWidth || data.mediaHeight !== naturalHeight) {
                   updateNodeData(id, { mediaWidth: naturalWidth, mediaHeight: naturalHeight });
@@ -6867,9 +6872,11 @@ const RenamableImageNode = ({ id, data: rawData, selected }: any) => {
   // remount (re-entry, or onlyRenderVisibleElements culling during zoom) never
   // re-measures and the box never jumps.
   const dims = resolveMediaDims(data);
+  const [tileAspect, setTileAspect] = useState<{ source: string; ratio: number } | null>(null);
+  const previewAspect = tileAspect && tileAspect.source === data.url ? tileAspect.ratio : null;
   const genBox = dims
     ? mediaBoxFromAspect(dims.w / dims.h)
-    : mediaBoxFromAspect(parseAspectRatio(paramAspect));
+    : mediaBoxFromAspect(previewAspect ?? parseAspectRatio(paramAspect));
   // Aspect handed to derived (annotated) nodes so they open at the right size.
   const effectiveAspect = dims ? `${dims.w}:${dims.h}` : paramAspect;
   const isPanorama = isLikelyPanoramaData(data);
@@ -6998,6 +7005,8 @@ const RenamableImageNode = ({ id, data: rawData, selected }: any) => {
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     if (w > 0 && h > 0) {
+      setTileAspect({ source: data.url, ratio: w / h });
+      if (!isOriginalImageResponse(data.url, img.currentSrc || img.src)) return;
       rememberMediaDims(data.url, w, h);
       // A regenerated file can have a different ratio. Correct stale persisted
       // dimensions too, but never let an old image load overwrite a newer URL.
