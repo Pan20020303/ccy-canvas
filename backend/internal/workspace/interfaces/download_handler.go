@@ -42,7 +42,7 @@ func inspectDownloadSource(ctx context.Context, signed string) downloadLinkData 
 		return downloadLinkData{SourceStatus: response.StatusCode}
 	case http.StatusOK, http.StatusPartialContent:
 		contentType := response.Header.Get("Content-Type")
-		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") && !strings.HasPrefix(contentType, "audio/") {
+		if contentType == "" || strings.HasPrefix(contentType, "application/octet-stream") {
 			contentType = sniffMediaType(signed)
 			if contentType == "" {
 				prefix, _ := io.ReadAll(io.LimitReader(response.Body, 512))

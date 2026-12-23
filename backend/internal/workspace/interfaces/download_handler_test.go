@@ -46,7 +46,7 @@ func TestDownloadProbeDoesNotOfferAnHTMLDocument(t *testing.T) {
 		_, _ = w.Write([]byte("<!doctype html><h1>storage failure</h1>"))
 	}))
 	defer server.Close()
-	if result := inspectDownloadSource(context.Background(), server.URL+"/error"); result.URL != "" {
+	if result := inspectDownloadSource(context.Background(), server.URL+"/error.png"); result.URL != "" {
 		t.Fatal("HTML error page was offered as a native media download")
 	}
 }
