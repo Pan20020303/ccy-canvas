@@ -3,6 +3,7 @@ package interfaces
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -272,6 +273,9 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 		}
 
 		client := safehttp.Client(60 * time.Second)
+		if ourObject {
+			client = safehttp.ClientForOwnedCloudURL(60*time.Second, signed)
+		}
 		rangeHeader := r.Header.Get("Range")
 		// A browser probes videos with Range requests so it can decode the first
 		// frame without downloading the whole file. Never turn that probe into a
@@ -302,6 +306,12 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 					req.Header.Set("Range", rng)
 				}
 				resp, lastErr = client.Do(req)
+				if errors.Is(lastErr, safehttp.ErrBlockedTarget) {
+					if resp != nil {
+						resp.Body.Close()
+					}
+					return nil, lastErr
+				}
 				if lastErr == nil && resp.StatusCode < 500 {
 					return resp, nil
 				}
@@ -332,6 +342,11 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 			resp, lastErr = fetch(fallback, upstreamRange)
 		}
 		if lastErr != nil {
+			if errors.Is(lastErr, safehttp.ErrBlockedTarget) {
+				w.Header().Set("X-Media-Source-Status", strconv.Itoa(http.StatusBadRequest))
+				http.Error(w, "Media address is blocked by the storage network policy", http.StatusBadRequest)
+				return
+			}
 			http.Error(w, "Failed to fetch media: "+lastErr.Error(), http.StatusBadGateway)
 			return
 		}

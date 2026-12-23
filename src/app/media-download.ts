@@ -12,7 +12,7 @@ const mediaExtensions: Record<string, string> = {
 
 class MediaSourceError extends Error {
   constructor(status: number) {
-    super(status === 404 || status === 410 ? '原文件已不存在' : `云存储拒绝访问此文件（HTTP ${status}），请检查存储账号状态或文件权限。`);
+    super(status === 400 ? '素材地址无法访问，请联系管理员检查存储配置。' : status === 404 || status === 410 ? '原文件已不存在' : `云存储拒绝访问此文件（HTTP ${status}），请检查存储账号状态或文件权限。`);
   }
 }
 
@@ -36,7 +36,7 @@ export async function downloadMediaFile(
       });
       if (response.ok) {
         const result = await response.json() as { data?: { url?: string; source_status?: number } };
-        if ([403, 404, 410, 451].includes(result.data?.source_status ?? 0)) throw new MediaSourceError(result.data!.source_status!);
+        if ([400, 403, 404, 410, 451].includes(result.data?.source_status ?? 0)) throw new MediaSourceError(result.data!.source_status!);
         const direct = result.data?.url;
         if (direct && new URL(direct).protocol === 'https:') {
           const link = document.createElement('a');

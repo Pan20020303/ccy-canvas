@@ -75,9 +75,9 @@ describe('downloadMediaFile', () => {
     expect(URL.createObjectURL).toHaveBeenCalledOnce();
   });
 
-  it.each([403, 404, 410, 451])('reports upstream %s before opening a broken native download', async status => {
+  it.each([400, 403, 404, 410, 451])('reports upstream %s before opening a broken native download', async status => {
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ data: { url: '', source_status: status } })));
-    await expect(downloadMediaFile('https://bucket.example/video.mp4', 'video.mp4')).rejects.toThrow(status === 404 || status === 410 ? '原文件已不存在' : '云存储拒绝访问');
+    await expect(downloadMediaFile('https://bucket.example/video.mp4', 'video.mp4')).rejects.toThrow(status === 400 ? '素材地址无法访问' : status === 404 || status === 410 ? '原文件已不存在' : '云存储拒绝访问');
     expect(globalThis.fetch).toHaveBeenCalledOnce();
     expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
     expect(URL.createObjectURL).not.toHaveBeenCalled();
@@ -90,5 +90,13 @@ describe('downloadMediaFile', () => {
     await expect(downloadMediaFile('/uploads/legacy.mp4', 'video.mp4')).rejects.toThrow('云存储拒绝访问');
     expect(globalThis.fetch).toHaveBeenCalledOnce();
     expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
+
+  it('does not retry a permanent storage network configuration failure', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('blocked address', {
+      status: 400, headers: { 'x-media-source-status': '400' },
+    }));
+    await expect(downloadMediaFile('/uploads/legacy.mp4', 'video.mp4')).rejects.toThrow('素材地址无法访问');
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
   });
 });

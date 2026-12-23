@@ -2,6 +2,7 @@ package interfaces
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -32,8 +33,11 @@ func inspectDownloadSource(ctx context.Context, signed string) downloadLinkData 
 	}
 	request.Header.Set("Range", "bytes=0-511")
 	request.Header.Set("User-Agent", "Mozilla/5.0 (compatible; CCYCanvasProxy/1.0)")
-	response, err := safehttp.Client(3 * time.Second).Do(request)
+	response, err := safehttp.ClientForOwnedCloudURL(3*time.Second, signed).Do(request)
 	if err != nil {
+		if errors.Is(err, safehttp.ErrBlockedTarget) {
+			return downloadLinkData{SourceStatus: http.StatusBadRequest}
+		}
 		return downloadLinkData{}
 	}
 	defer response.Body.Close()
