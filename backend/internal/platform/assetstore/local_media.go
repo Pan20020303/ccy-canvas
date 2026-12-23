@@ -53,9 +53,15 @@ func NewLocalMediaHandler(root string) http.Handler {
 	if err == nil {
 		root = absolute
 	}
+	cacheDir := filepath.Join(filepath.Dir(root), "."+filepath.Base(root)+"-thumb-cache")
+	if configured := strings.TrimSpace(os.Getenv("MEDIA_CACHE_DIR")); configured != "" {
+		// Services can write uploads and the configured cache without having
+		// permission to create a sibling directory in the application root.
+		cacheDir = filepath.Join(configured, "thumbnails")
+	}
 	return &LocalMediaHandler{
 		root:        root,
-		cacheDir:    filepath.Join(filepath.Dir(root), "."+filepath.Base(root)+"-thumb-cache"),
+		cacheDir:    cacheDir,
 		slots:       make(chan struct{}, 2),
 		promotedURL: promotedStagingURL,
 	}

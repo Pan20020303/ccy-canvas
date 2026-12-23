@@ -52,4 +52,26 @@ describe('downloadMediaFile', () => {
     await expect(downloadMediaFile('/uploads/missing.mp4', 'missing.mp4')).rejects.toThrow('原文件已不存在');
     expect(globalThis.fetch).toHaveBeenCalledOnce();
   });
+
+  it('hands an owned cloud file to the browser without buffering or proxying its bytes', async () => {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ data: { url: 'https://bucket.example/video.webm?temporary=signature' } }), {
+      headers: { 'content-type': 'application/json' },
+    }));
+    await downloadMediaFile('https://bucket.example/video.webm', 'video.webm');
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toContain('/api/app/download-link?');
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
+  });
+
+  it('retains verified proxy downloads when a remote host cannot be signed', async () => {
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { url: '' } })))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), {
+        headers: { 'content-type': 'image/png', 'content-length': '3' },
+      }));
+    await downloadMediaFile('https://unrelated.example/image.png', 'image.png');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(URL.createObjectURL).toHaveBeenCalledOnce();
+  });
 });
