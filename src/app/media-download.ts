@@ -10,6 +10,12 @@ const mediaExtensions: Record<string, string> = {
   'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/mp4': 'm4a',
 };
 
+class MediaSourceError extends Error {
+  constructor(status: number) {
+    super(status === 404 || status === 410 ? '原文件已不存在' : `云存储拒绝访问此文件（HTTP ${status}），请检查存储账号状态或文件权限。`);
+  }
+}
+
 export async function downloadMediaFile(
   src: string,
   filename: string,
@@ -29,7 +35,8 @@ export async function downloadMediaFile(
         credentials: 'include', signal: AbortSignal.timeout(5000),
       });
       if (response.ok) {
-        const result = await response.json() as { data?: { url?: string } };
+        const result = await response.json() as { data?: { url?: string; source_status?: number } };
+        if ([403, 404, 410, 451].includes(result.data?.source_status ?? 0)) throw new MediaSourceError(result.data!.source_status!);
         const direct = result.data?.url;
         if (direct && new URL(direct).protocol === 'https:') {
           const link = document.createElement('a');
@@ -38,7 +45,10 @@ export async function downloadMediaFile(
           return;
         }
       } else { await response.body?.cancel(); }
-    } catch { /* Local/third-party media and unavailable signing use the verified transfer below. */ }
+    } catch (error) {
+      if (error instanceof MediaSourceError) throw error;
+      // Unsupported stores and transient signing/probe failures retain the proxy.
+    }
   }
 
   let lastError: unknown;

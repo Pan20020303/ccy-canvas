@@ -35,7 +35,7 @@ const maxProxyAVSize = 2 * 1024 * 1024 * 1024 // 2 GB for seekable video/audio
 func RegisterUploadRoutes(r chi.Router, sm session.Manager) {
 	cache := newMediaCache() // nil unless MEDIA_CACHE_DIR is set (opt-in)
 	r.Get("/api/app/proxy-media", proxyMediaHandler(sm, cache))
-	r.Get("/api/app/download-link", downloadLinkHandler(sm))
+	r.Get("/api/app/download-link", downloadLinkHandler(sm, cache))
 	r.Get("/api/app/media-thumbnail", localMediaThumbnailHandler(sm, cache))
 	r.Post("/api/app/upload", func(w http.ResponseWriter, r *http.Request) {
 		// Auth check.
@@ -344,6 +344,11 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 				http.Error(w, "Requested range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusUnavailableForLegalReasons {
+				w.Header().Set("X-Media-Source-Status", strconv.Itoa(resp.StatusCode))
+				http.Error(w, "Upstream media unavailable", resp.StatusCode)
 				return
 			}
 			http.Error(w, fmt.Sprintf("Upstream returned HTTP %d", resp.StatusCode), http.StatusBadGateway)

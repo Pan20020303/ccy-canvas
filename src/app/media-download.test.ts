@@ -74,4 +74,21 @@ describe('downloadMediaFile', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     expect(URL.createObjectURL).toHaveBeenCalledOnce();
   });
+
+  it.each([403, 404, 410, 451])('reports upstream %s before opening a broken native download', async status => {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ data: { url: '', source_status: status } })));
+    await expect(downloadMediaFile('https://bucket.example/video.mp4', 'video.mp4')).rejects.toThrow(status === 404 || status === 410 ? '原文件已不存在' : '云存储拒绝访问');
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it('does not repeatedly fetch an object disabled by its storage provider', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('source unavailable', {
+      status: 451, headers: { 'x-media-source-status': '451' },
+    }));
+    await expect(downloadMediaFile('/uploads/legacy.mp4', 'video.mp4')).rejects.toThrow('云存储拒绝访问');
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
 });
