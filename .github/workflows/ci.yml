@@ -155,7 +155,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     environment:
       name: production
-      url: http://152.136.110.180/
+      url: https://152.136.110.180/
     runs-on: ubuntu-24.04
     timeout-minutes: 85
     permissions:

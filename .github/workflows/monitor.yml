@@ -19,8 +19,8 @@ jobs:
           deadline=time.monotonic()+120
           while True:
               try:
-                  api=get('http://152.136.110.180/ccyapi/api/health')['data']
-                  web=get('http://152.136.110.180/release.json')
+                  api=get('https://152.136.110.180/ccyapi/api/health')['data']
+                  web=get('https://152.136.110.180/release.json')
                   assert api['status']=='ok' and api.get('version','legacy')==web['commit'], 'Canvas unhealthy or release versions differ'
                   print('Healthy release:',web['commit'])
                   break
