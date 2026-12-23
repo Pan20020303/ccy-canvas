@@ -1,39 +1,93 @@
 import { useEffect, useState, type MutableRefObject } from 'react';
 import { ChevronFirst, ChevronLast, Pause, Play, Repeat } from 'lucide-react';
-import { CLIP_LABELS, FRAME_RATE, TAKE_LENGTH, frameTime, type Clip, type Motion, type StageClock } from './director-motion';
+import { bodyTypeOf, type ActorTransform } from './director-actors';
+import { CLIP_LABELS, FRAME_RATE, TAKE_LENGTH, canTravel, frameTime, strideSpeed, travelAt, travelOf, travelTo, type Clip, type Motion, type StageClock } from './director-motion';
 
-export function MotionPicker({ clips, value, onChange, zh, unavailable }: {
-  clips: Clip[]; value?: Motion; onChange: (motion?: Motion) => void; zh: boolean; unavailable: boolean;
+// Keep partial input such as "-" or "1." local until the change is
+// committed. One endpoint change should create one undo step.
+function EndCoordinate({ label, value, onCommit }: {
+  label: string; value: number; onCommit: (n: number) => void;
 }) {
+  const [draft, setDraft] = useState<string>();
+  return <label className="text-white/70">
+    {label}
+    <input type="number" step={0.1} value={draft ?? Number(value.toFixed(2))}
+      onChange={e => setDraft(e.target.value)}
+      onKeyDown={e => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+        if (e.key === 'Escape') setDraft(undefined);
+      }}
+      onBlur={e => {
+        const n = e.target.valueAsNumber;
+        if (draft !== undefined && Number.isFinite(n) && n !== Number(value.toFixed(2))) onCommit(n);
+        setDraft(undefined);
+      }}
+      className="w-full rounded border border-white/15 bg-black/30 px-2 py-1 font-mono text-white"/>
+  </label>;
+}
+
+export function MotionPicker({ clips, actor, onChange, zh, unavailable }: {
+  clips: Clip[]; actor: ActorTransform; onChange: (motion?: Motion, yaw?: number) => void; zh: boolean; unavailable: boolean;
+}) {
+  const value = actor.motion;
   const current = clips.find(c => c.name === value?.clip);
+  const travel = travelOf(value);
+  const end = travelAt(actor, TAKE_LENGTH);
+  const x = actor.position[0] + end.x, z = actor.position[2] + end.z;
+  const depth = bodyTypeOf(actor.assetId).widthMul * (actor.scaleXYZ?.[2] ?? actor.scale);
   return <div className="space-y-2 text-[12px] leading-relaxed [&_button]:text-[12px] [&_label]:text-[12px]">
-    <p className="text-white/60">{zh ? '角色原地演示动作，站位由移动工具控制。可在姿势中微调关节。' : 'Clips play in place. Use Move for blocking and Pose to refine joints.'}</p>
+    <p className="text-white/60">{zh ? '行走和跑步可开启直线走位。关节可在姿势中微调。' : 'Walk and run can follow a straight path. Refine joints in Pose.'}</p>
     {!clips.length && <p role="status" className="text-amber-200">{unavailable
       ? (zh ? '模型加载失败，已切换到静态素体。请重新打开导演台重试。' : 'Static fallback active. Reopen the stage to retry.')
       : (zh ? '正在加载骨骼动作…' : 'Loading rig…')}</p>}
     <div className="grid grid-cols-2 gap-1.5">
       {clips.map(({name, duration}) => <button type="button" key={name} aria-pressed={name === value?.clip}
-        onClick={() => onChange({clip:name, speed:1, loop:duration >= 0.1, offset:0})}
+        onClick={() => {
+          if (name !== value?.clip) onChange({clip:name, speed:1, loop:duration >= 0.1, offset:0,
+            travel: canTravel(name) ? travel : undefined});
+        }}
         className="flex items-center justify-between rounded-md border border-white/10 bg-white/5 px-2 py-1 text-white/80 hover:border-violet-300/60 aria-pressed:border-violet-300/70 aria-pressed:bg-violet-400/20">
         {zh ? CLIP_LABELS[name] || name : name}
         <span className="font-mono text-[10px] text-white/50">{duration < 0.1 ? (zh?'定格':'pose') : duration.toFixed(2)+'s'}</span>
       </button>)}
     </div>
     {current && current.duration >= 0.1 && value && <>
-      <label className="flex items-center justify-between gap-2">{zh?'速度':'Speed'}
+      {canTravel(value.clip) && <button type="button"
+        className="w-full rounded border border-white/15 px-2 py-1 hover:bg-white/10 aria-pressed:border-violet-300/70 aria-pressed:bg-violet-400/20"
+        aria-pressed={!!travel} onClick={() => onChange({...value, travel: travel ? undefined :
+          {distance: strideSpeed(value.clip, depth), duration: 1}})}>
+        {zh ? '直线走位' : 'Straight path'}
+      </button>}
+      {travel ? <>
+        <div className="grid grid-cols-2 gap-2">
+          {(['X', 'Z'] as const).map(axis => <EndCoordinate key={actor.id + axis}
+            label={(zh ? '终点 ' : 'End ') + axis} value={axis === 'X' ? x : z}
+            onCommit={n => {
+              const {distance, yaw} = travelTo(actor, axis === 'X' ? n : x, axis === 'Z' ? n : z);
+              if (Number.isFinite(distance)) onChange({...value, travel:{...travel,distance}}, yaw);
+            }}
+          />)}
+        </div>
+        <label className="flex items-center justify-between gap-2">{zh ? '到达时间' : 'Arrival'}
+          <input className="min-w-0 flex-1 accent-violet-400" type="range" min={0.25} max={TAKE_LENGTH} step={0.25}
+            value={travel.duration} onChange={e=>onChange({...value,travel:{...travel,duration:Number(e.target.value)}})}/>
+          <span className="font-mono">{travel.duration.toFixed(2)}s</span>
+        </label>
+        <p className="text-white/60">{travel.distance.toFixed(2)} m · {(travel.distance/travel.duration).toFixed(2)} m/s · {zh ? '到达后定格' : 'Hold on arrival'}</p>
+      </> : <label className="flex items-center justify-between gap-2">{zh?'速度':'Speed'}
         <input className="w-28 accent-violet-400" type="range" min={0.25} max={2} step={0.05} value={value.speed}
           onChange={e=>onChange({...value, speed:Number(e.target.value)})}/>
         <span className="w-12 font-mono">{value.speed.toFixed(2)}×</span>
-      </label>
+      </label>}
       <label className="flex items-center justify-between gap-2">{zh?'起始偏移':'Offset'}
         <input className="w-28 accent-violet-400" type="range" min={0} max={current.duration} step={0.01} value={value.offset}
           onChange={e=>onChange({...value, offset:Number(e.target.value)})}/>
         <span className="w-12 font-mono">{value.offset.toFixed(2)}s</span>
       </label>
-      <button type="button" className="flex items-center gap-2 rounded px-2 py-1 text-white/60 aria-pressed:bg-violet-400/20 aria-pressed:text-violet-200"
+      {!travel && <button type="button" className="flex items-center gap-2 rounded px-2 py-1 text-white/60 aria-pressed:bg-violet-400/20 aria-pressed:text-violet-200"
         aria-pressed={value.loop} onClick={()=>onChange({...value,loop:!value.loop})}>
         <Repeat size={14}/>{value.loop ? (zh?'循环播放':'Loop') : (zh?'播完定格':'Hold last frame')}
-      </button>
+      </button>}
     </>}
     {value && <button type="button" className="w-full rounded border border-white/15 py-1.5 hover:bg-white/10" onClick={()=>onChange()}>
       {zh?'恢复手动姿势':'Restore manual pose'}

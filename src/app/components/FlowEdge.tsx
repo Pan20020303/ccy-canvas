@@ -87,7 +87,6 @@ export const FlowEdge = memo(function FlowEdge({
     event.stopPropagation();
     if (readOnly) return;
     const store = useStore.getState();
-    store.pushUndoSnapshot();
     store.onEdgesChange([{ type: 'remove', id }]);
   };
 

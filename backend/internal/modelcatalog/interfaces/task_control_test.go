@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"ccy-canvas/backend/internal/modelcatalog/application"
 	"ccy-canvas/backend/internal/platform/authn"
@@ -23,11 +24,20 @@ const controlOwner = "02000000-0000-0000-0000-000000000000"
 const controlID = "01000000-0000-0000-0000-000000000000"
 
 type controlsFake struct {
+	cache  Cache
 	result sqlc.TaskCancellation
 	err    error
 	calls  int
 	user   string
 	limit  int32
+}
+
+func (f *controlsFake) GetTaskControlForUser(_ context.Context, id, user pgtype.UUID) (sqlc.TaskControlRow, error) {
+	f.calls++
+	if formatPgUUID(id) != controlID || formatPgUUID(user) != controlOwner {
+		return sqlc.TaskControlRow{}, pgx.ErrNoRows
+	}
+	return f.result.Task, f.err
 }
 
 func (f *controlsFake) ListRecentTasksForUser(_ context.Context, user pgtype.UUID, limit int32) ([]sqlc.TaskControlRow, error) {
@@ -67,6 +77,7 @@ func controlFixture(t *testing.T, fake *controlsFake, queue *cleanupFake) (http.
 	api.UseMiddleware(authn.Middleware(api, manager))
 	h := NewHandler(application.NewService(nil, nil), nil)
 	h.taskControls = fake
+	h.WithCache(fake.cache)
 	h.tasks = queue
 	h.RegisterRoutes(api)
 	return router, manager
@@ -89,6 +100,61 @@ func controlRow(status string) sqlc.TaskControlRow {
 	var id pgtype.UUID
 	_ = id.Scan(controlID)
 	return sqlc.TaskControlRow{ID: id, NodeID: "n1", ProjectID: "p1", ProjectName: "Test project", ServiceType: "video", Model: "offline-model", Status: status, AsynqTaskID: "redis-task", BillingVerified: true, Payload: []byte(`{"secret":"never expose"}`)}
+}
+
+type controlCache struct {
+	key    string
+	item   TaskItem
+	writes int
+}
+
+func (c *controlCache) Get(_ context.Context, key string, dst any) bool {
+	if c.key != key {
+		return false
+	}
+	*dst.(*TaskItem) = c.item
+	return true
+}
+
+func (c *controlCache) Set(_ context.Context, key string, value any, _ time.Duration) {
+	c.key, c.item = key, value.(TaskItem)
+	c.writes++
+}
+
+func TestTaskPollingOnlyCachesImmutableResultsForOwner(t *testing.T) {
+	cache := &controlCache{
+		key:  taskCacheKey(controlOwner, controlID),
+		item: TaskItem{ID: controlID, Status: "queued"},
+	}
+	store := &controlsFake{cache: cache}
+	router, manager := controlFixture(t, store, &cleanupFake{})
+	get := func(user string) *httptest.ResponseRecorder {
+		return controlRequest(t, router, manager, http.MethodGet, "/api/app/tasks/"+controlID, user)
+	}
+
+	for _, status := range []string{"queued", "pending", "running", "retrying", "persisting"} {
+		store.result.Task = controlRow(status)
+		response := get(controlOwner)
+		if response.Code != 200 || !strings.Contains(response.Body.String(), `"status":"`+status+`"`) || cache.writes != 0 {
+			t.Fatalf("active %s: %d writes, %d %s", status, cache.writes, response.Code, response.Body.String())
+		}
+	}
+
+	store.result.Task = controlRow("success")
+	store.result.Task.ResultURL = "final.jpg"
+	cache.item = TaskItem{ID: "wrong-task", Status: "success", ResultURL: "stale.jpg"}
+	for range 2 {
+		response := get(controlOwner)
+		if response.Code != 200 || !strings.Contains(response.Body.String(), "final.jpg") {
+			t.Fatalf("poll result: %d %s", response.Code, response.Body.String())
+		}
+	}
+	if store.calls != 6 || cache.writes != 1 {
+		t.Fatalf("expected one terminal DB query and cache write, got %d total queries, %d writes", store.calls, cache.writes)
+	}
+	if response := get("03000000-0000-0000-0000-000000000000"); response.Code != 404 {
+		t.Fatalf("other user received %d", response.Code)
+	}
 }
 
 func TestTaskControlRoutesRequireOwnershipAndDoNotGenerate(t *testing.T) {

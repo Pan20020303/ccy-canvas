@@ -175,8 +175,9 @@ describe('film workspace interactions', () => {
     const store = filmStore(state.user); store.getState().patch(p => ({ step: 2, script: '旅人来到车站。', settings: { ...p.settings, extractModel: 'text-channel:gpt-4.1-mini', extractSkillId: 'extract-skill' }, jobs: [{ id: 'failed', kind: 'extract', status: 'error', error: '旧模型出错', nodeId: 'old', startedAt: 1, sourceScript: '旅人来到车站。', payload: { service_type: 'text', model: 'old-model', prompt: '旧指令' } }] }));
     await render(); await act(async () => host.querySelector<HTMLButtonElement>('.film-task-button')!.click()); await click('重试');
     expect(state.skills).toHaveBeenCalledWith(true);
+    // Skill markdown is loaded asynchronously, including on retries.
+    await act(async () => { await vi.waitFor(() => expect(store.getState().project.jobs[1]?.status).toBe('success')); });
     expect(state.generate).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-4.1-mini', provider_config_id: 'text-channel', prompt: expect.stringContaining('锁定角色的外貌和场景细节') }));
-    expect(store.getState().project.jobs[1].status).toBe('success');
     expect(store.getState().project.assets[0].name).toBe('车站');
   });
   it('persists workbench switches per project and cancellation leaves settings untouched', async () => {
@@ -293,6 +294,7 @@ describe('film workspace interactions', () => {
     store.getState().patch(p => ({ script: '旅人来到车站', step: 2, settings: { ...p.settings, assetPromptTemplates: { scene: '表现站台空间层次' } }, assets: [{ id: 'scene', name: '车站', type: 'scene', description: '早晨', source: 'uploaded', locked: false, history: [] }] }));
     state.generate.mockResolvedValue({ type: 'text', content: '清晨站台，雾中铁轨，明亮的纵深空间。' });
     await render(); await click('编辑素材'); await click('AI完善描述');
+    await act(async () => { await vi.waitFor(() => expect(state.generate).toHaveBeenCalledTimes(1)); });
     expect(state.generate).toHaveBeenCalledWith(expect.objectContaining({ service_type: 'text', prompt: expect.stringContaining('表现站台空间层次') }));
     expect(document.querySelector('[aria-label="生成描述"]')?.textContent).toContain('雾中铁轨');
     expect(store.getState().project.assets[0].url).toBeUndefined();

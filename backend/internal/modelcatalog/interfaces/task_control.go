@@ -16,6 +16,7 @@ import (
 )
 
 type taskControlQueries interface {
+	GetTaskControlForUser(context.Context, pgtype.UUID, pgtype.UUID) (sqlc.TaskControlRow, error)
 	ListRecentTasksForUser(context.Context, pgtype.UUID, int32) ([]sqlc.TaskControlRow, error)
 	CancelQueuedTaskForUser(context.Context, pgtype.UUID, pgtype.UUID) (sqlc.TaskCancellation, error)
 }
@@ -144,9 +145,6 @@ func (h *Handler) cancelTask(ctx context.Context, input *getTaskByIDInput) (*can
 			if err := remover.RemoveCancelledTask(ctx, result.Task.ServiceType, result.Task.AsynqTaskID); err != nil {
 				log.Printf("[tasks] cancelled %s; queue cleanup deferred: %v", input.ID, err)
 			}
-		}
-		if h.cache != nil {
-			h.cache.Delete(ctx, taskCacheKey(formatPgUUID(userID), input.ID))
 		}
 		if result.Reason == "cancelled" {
 			h.svc.PublishTaskCancellation(formatPgUUID(userID), input.ID, result.Task.NodeID, result.Task.ProjectID, result.Task.ServiceType)

@@ -14,8 +14,8 @@
 
 | 工具       | 最低版本 | 安装提示                                              |
 | ---------- | -------- | ----------------------------------------------------- |
-| Go         | 1.22+    | https://go.dev/dl/                                    |
-| Node.js    | 20+      | https://nodejs.org/  （只用于一次性 build，无需常驻） |
+| Go         | 1.27+    | [安装 Go](https://go.dev/dl/) 并使用同系列最新补丁 |
+| Node.js    | 24 LTS 或 26 LTS | [安装 Node.js](https://nodejs.org/)，推荐 26 LTS。前端构建和服务商 TypeScript 脚本均需 Node.js |
 | Docker     | 24+      | 用来跑 PostgreSQL（最省事）                           |
 | Nginx      | 1.20+    | 反代前端 + 静态文件（推荐，不强制）                   |
 
@@ -282,8 +282,8 @@ bash scripts/start.sh
 
 | 工具             | 安装方式                                                                |
 | ---------------- | ----------------------------------------------------------------------- |
-| Go 1.22+         | https://go.dev/dl/  下载 .msi，安装时自动加入 PATH                      |
-| Node.js 20+      | https://nodejs.org/  下载 LTS .msi                                      |
+| Go 1.27+         | [下载 Go 安装包](https://go.dev/dl/)，安装时自动加入 PATH |
+| Node.js 24 LTS 或 26 LTS | [下载 Node.js 安装包](https://nodejs.org/)，推荐 26 LTS |
 | Docker Desktop   | https://www.docker.com/products/docker-desktop/  （需开 WSL2 后端）     |
 | Git for Windows  | https://git-scm.com/  附带 `gzip`、`ssh`，备份脚本会用                  |
 | **可选** NSSM    | `choco install nssm` 或 https://nssm.cc/download — 用于注册 Windows 服务 |

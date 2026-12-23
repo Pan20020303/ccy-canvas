@@ -396,10 +396,6 @@ func channelHealthCacheKey(id string) string {
 
 const unreadAlertsCacheKey = "alerts:unread_count:global"
 
-func generationTaskCacheKey(requestID string) string {
-	return "generation_task:" + requestID
-}
-
 func normalizeProviderConfig(pc *domain.ProviderConfig) {
 	pc.BaseURL = normalizeGatewayBaseURL(pc.BaseURL, pc.APISpec)
 	pc.AdapterRuntime = strings.ToLower(strings.TrimSpace(pc.AdapterRuntime))
@@ -1556,9 +1552,6 @@ func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateR
 		if perr := s.repo.MarkGenerationLogPersisting(ctx, req.GenerationLogID, staged, int32(duration.Milliseconds())); perr != nil {
 			return out, fmt.Errorf("asset persistence failed: generated media staged locally but persisting status could not be saved: %w", perr)
 		}
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(req.GenerationLogID))
-		}
 	}
 	out.pending = true
 	s.publishTaskEventWithStatus(req, result, nil, duration, "persisting")
@@ -1778,9 +1771,6 @@ func (s *Service) persistTerminalFailure(logID, errMsg string, duration time.Dur
 	for attempt := 1; attempt <= 2; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		transitioned, err := s.repo.MarkGenerationLogFailed(ctx, logID, errMsg, int32(duration.Milliseconds()))
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(logID))
-		}
 		cancel()
 		if err == nil {
 			return transitioned
@@ -1870,9 +1860,6 @@ func (s *Service) ReapStaleGenerations(ctx context.Context) (int, error) {
 			continue // task finished between SELECT and UPDATE — leave it
 		}
 		reaped++
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(row.ID))
-		}
 		// Notify the UI so the node flips from spinning to error.
 		s.publishTaskEvent(GenerateRequest{
 			GenerationLogID: row.ID,
@@ -1975,9 +1962,6 @@ func (s *Service) persistGenerationOutcome(logID string, result *GenerateResult,
 		}
 		if writeErr == nil {
 			writeErr = s.repo.UpdateGenerationLogResult(ctx, logID, status, resultURL, errMsg, int32(duration.Milliseconds()), cacheHit)
-		}
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(logID))
 		}
 		cancel()
 		if writeErr == nil {

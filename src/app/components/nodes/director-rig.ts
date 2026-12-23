@@ -95,8 +95,9 @@ export function createDirectorRig(scene: THREE.Object3D, animations: readonly TH
       // in mesh space so raised hands remain selectable after a crouch.
       const sphere = obj.geometry.boundingSphere;
       if (sphere) {
-        obj.boundingSphere = sphere.clone().applyMatrix4(obj.bindMatrix).applyMatrix4(obj.bindMatrixInverse);
-        obj.boundingSphere.radius *= 1.35;
+        const bounds = sphere.clone().applyMatrix4(obj.bindMatrix).applyMatrix4(obj.bindMatrixInverse);
+        bounds.radius *= 1.35;
+        obj.boundingSphere = bounds;
       }
     }
     if (obj instanceof THREE.Mesh) {

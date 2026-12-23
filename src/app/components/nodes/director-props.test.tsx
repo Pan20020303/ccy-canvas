@@ -1,5 +1,4 @@
 /* @vitest-environment jsdom */
-import { createRequire } from 'node:module';
 import { act, createRef } from 'react';
 import { createRoot, extend } from '@react-three/fiber';
 import * as THREE from 'three';
@@ -7,6 +6,13 @@ import { SVGRenderer } from 'three/examples/jsm/renderers/SVGRenderer.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parseBlockingPlan } from './director-blocking';
 import { PROP_DEFS, PropMesh } from './director-props';
+
+// Node defaults to Fiber's legacy CJS entry. Load its module build just
+// like Vite does, so the reconciler and SVG renderer use the same Three.
+vi.mock('@react-three/fiber', async () => {
+  const entry = '@react-three/fiber/dist/react-three-fiber.esm.js';
+  return import(entry);
+});
 
 // Use Fiber's actual reconciler and Three's CPU renderer in CI. A nonempty
 // SVG requires real projected triangles, not just a tree of JSX components.
@@ -19,9 +25,6 @@ describe('导演台道具', () => {
 
   beforeAll(async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    // Node resolves Fiber's CommonJS build. Register its matching material
-    // constructors so Fiber can convert CSS colors with instanceof Color.
-    const materials = createRequire(import.meta.url)('three') as typeof THREE;
     extend({
       Group: THREE.Group, Mesh: THREE.Mesh, AmbientLight: THREE.AmbientLight,
       BoxGeometry: THREE.BoxGeometry, SphereGeometry: THREE.SphereGeometry,
@@ -29,7 +32,7 @@ describe('导演台道具', () => {
       ConeGeometry: THREE.ConeGeometry, DodecahedronGeometry: THREE.DodecahedronGeometry,
       TorusGeometry: THREE.TorusGeometry, PlaneGeometry: THREE.PlaneGeometry,
       CircleGeometry: THREE.CircleGeometry,
-      MeshStandardMaterial: materials.MeshStandardMaterial, MeshBasicMaterial: materials.MeshBasicMaterial,
+      MeshStandardMaterial: THREE.MeshStandardMaterial, MeshBasicMaterial: THREE.MeshBasicMaterial,
     });
     await root.configure({ gl: renderer, scene, frameloop: 'never', size: { width: 360, height: 360, top: 0, left: 0 } });
     const refs = PROP_DEFS.map(() => createRef<THREE.Group>());

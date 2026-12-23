@@ -54,8 +54,6 @@ func finalizeQueuedEnqueueFailure(q *sqlc.Queries, publisher enqueueFailurePubli
 type Cache interface {
 	Get(ctx context.Context, key string, dst any) bool
 	Set(ctx context.Context, key string, value any, ttl time.Duration)
-	Delete(ctx context.Context, keys ...string)
-	DeletePattern(ctx context.Context, pattern string)
 }
 
 // TaskGenerationPayload mirrors tasks.GenerationPayload structurally.
@@ -1578,9 +1576,11 @@ func taskCacheKey(userID, id string) string {
 	return "generation_task:" + userID + ":" + id
 }
 
-func isActiveTaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "queued", "pending", "running", "retrying", "persisting":
+// Only terminal states are immutable. Active states (including staging URLs)
+// always come from Postgres so polling never masks a just-committed result.
+func isCacheableTaskStatus(status string) bool {
+	switch status {
+	case "success", "error", "cancelled", "dead":
 		return true
 	default:
 		return false
@@ -1588,50 +1588,40 @@ func isActiveTaskStatus(status string) bool {
 }
 
 func (h *Handler) getTaskByID(ctx context.Context, input *getTaskByIDInput) (*taskOutput, error) {
-	if h.q == nil {
-		return nil, huma.Error500InternalServerError("Database unavailable")
-	}
-	var userID pgtype.UUID
-	var userIDStr string
-	if claims, ok := authn.ClaimsFromContext(ctx); ok {
-		userIDStr = claims.UserID
-		_ = userID.Scan(claims.UserID)
-	}
-	if !userID.Valid {
-		return nil, huma.Error401Unauthorized("Authentication required")
-	}
-	if h.cache != nil {
-		var cached TaskItem
-		if h.cache.Get(ctx, taskCacheKey(userIDStr, input.ID), &cached) {
-			if !isActiveTaskStatus(cached.Status) {
-				out := &taskOutput{}
-				out.Body.Data = cached
-				out.Body.RequestID = httpx.RequestIDFrom(ctx)
-				return out, nil
-			}
-		}
+	userID, err := taskControlUser(ctx)
+	if err != nil {
+		return nil, err
 	}
 	var taskID pgtype.UUID
-	if err := taskID.Scan(input.ID); err != nil {
+	if taskID.Scan(input.ID) != nil || !taskID.Valid {
 		return nil, huma.Error400BadRequest("Invalid task id")
 	}
-	row, err := h.q.GetTaskControlForUser(ctx, taskID, userID)
+	q := h.taskControlStore()
+	if q == nil {
+		return nil, huma.Error500InternalServerError("Database unavailable")
+	}
+	id := formatPgUUID(taskID)
+	key := taskCacheKey(formatPgUUID(userID), id)
+	out := &taskOutput{}
+	out.Body.RequestID = httpx.RequestIDFrom(ctx)
+	if h.cache != nil {
+		var cached TaskItem
+		if h.cache.Get(ctx, key, &cached) && cached.ID == id && isCacheableTaskStatus(cached.Status) {
+			out.Body.Data = cached
+			return out, nil
+		}
+	}
+	row, err := q.GetTaskControlForUser(ctx, taskID, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, huma.Error404NotFound("Task not found")
 	}
 	if err != nil {
 		return nil, huma.Error503ServiceUnavailable("Task status temporarily unavailable")
 	}
-	out := &taskOutput{}
 	out.Body.Data = controlTaskItem(row)
-	if h.cache != nil {
-		if isActiveTaskStatus(out.Body.Data.Status) {
-			h.cache.Set(ctx, taskCacheKey(userIDStr, input.ID), out.Body.Data, 2*time.Second)
-		} else {
-			h.cache.Set(ctx, taskCacheKey(userIDStr, input.ID), out.Body.Data, 5*time.Minute)
-		}
+	if h.cache != nil && isCacheableTaskStatus(out.Body.Data.Status) {
+		h.cache.Set(ctx, key, out.Body.Data, 5*time.Minute)
 	}
-	out.Body.RequestID = httpx.RequestIDFrom(ctx)
 	return out, nil
 }
 
@@ -1954,17 +1944,6 @@ func (h *Handler) enqueueGeneration(ctx context.Context, logID pgtype.UUID, req 
 		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = h.q.MarkGenerationLogAsynqTaskID(ackCtx, logID, asynqTaskID)
-	}
-	if h.cache != nil {
-		h.cache.Set(ctx, taskCacheKey(req.UserID, logIDStr), TaskItem{
-			ID:          logIDStr,
-			NodeID:      req.NodeID,
-			ProjectID:   req.ProjectID,
-			ServiceType: req.ServiceType,
-			Model:       req.Model,
-			Status:      "queued",
-			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
-		}, 15*time.Minute)
 	}
 	return queuedGenerationResponse(ctx, logID), nil
 }

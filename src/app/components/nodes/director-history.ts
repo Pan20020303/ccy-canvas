@@ -55,7 +55,7 @@ function gestureKey(field: string, prev: unknown, next: unknown): string {
   if (keys.length !== 1) return '';
   const k = keys[0];
   const key = field + '.' + k;
-  if (k === 'motion' || k === 'pose') return gestureKey(key,a[k],b[k]);
+  if (k === 'motion' || k === 'pose' || k === 'travel') return gestureKey(key,a[k],b[k]);
   if (typeof b[k] === 'number' || k === 'label' || k === 'color' || Array.isArray(b[k])) return key;
   return '';
 }

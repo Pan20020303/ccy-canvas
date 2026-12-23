@@ -333,12 +333,14 @@ html.theme-light .prompt-editor-scroll {
      - resizing a node    → handled by the resize handle's own cursor
 */
 .react-flow__pane,
+.react-flow__pane::before,
 .react-flow__renderer,
 .react-flow__container {
   cursor: default !important;
 }
 
 .react-flow__pane.dragging,
+.react-flow__pane.dragging::before,
 .react-flow__node.dragging {
   cursor: grabbing !important;
 }
@@ -351,6 +353,7 @@ html.theme-light .prompt-editor-scroll {
 .canvas-mode-grab,
 .canvas-mode-grab *:not(.canvas-node-prompt, .canvas-node-prompt *),
 .canvas-mode-grab .react-flow__pane,
+.canvas-mode-grab .react-flow__pane::before,
 .canvas-mode-grab .react-flow__node,
 .canvas-mode-grab .react-flow__renderer {
   cursor: grab !important;
@@ -359,6 +362,7 @@ html.theme-light .prompt-editor-scroll {
 .canvas-mode-grabbing,
 .canvas-mode-grabbing *:not(.canvas-node-prompt, .canvas-node-prompt *),
 .canvas-mode-grabbing .react-flow__pane,
+.canvas-mode-grabbing .react-flow__pane::before,
 .canvas-mode-grabbing .react-flow__node,
 .canvas-mode-grabbing .react-flow__renderer {
   cursor: grabbing !important;

@@ -5,7 +5,7 @@ import { CameraControls, Grid, TransformControls, useGLTF } from '@react-three/d
 import { DirectorActor, StagePlayback, Billboard } from './DirectorActor';
 import { DirectorTimeline, MotionPicker } from './DirectorMotionPanel';
 import { bodyTypeOf, BODY_TYPES, BODY_TYPE_IDS, DEFAULT_ACTOR, DEFAULT_POSE, MODEL_URL, POSE_PRESETS, type ActorTransform } from './director-actors';
-import { frameTime, readTransform, withoutStageHelpers, type Clip, type StageClock } from './director-motion';
+import { frameTime, readTransform, travelAt, travelOf, withoutStageHelpers, type Clip, type StageClock } from './director-motion';
 import {
   X, Camera, Loader2, Move3D, RotateCw, Maximize2, Plus, Video as VideoIcon, Trash2, UserPlus,
   RefreshCw, PersonStanding, Settings2, ChevronDown, Eye,
@@ -777,13 +777,13 @@ export function DirectorStageOverlay() {
     // 焦点 = 演员质心(x/z 平均),没有演员就取原点。
     let fx = 0;
     let fz = 0;
-    if (actors.length > 0) {
-      for (const a of actors) { fx += a.position[0]; fz += a.position[2]; }
-      fx /= actors.length;
-      fz /= actors.length;
-    }
     const focus = selectedActor ?? (actors.length === 1 ? actors[0] : undefined);
-    if (focus) [fx,,fz] = focus.position;
+    const subjects = focus ? [focus] : actors;
+    for (const a of subjects) {
+      const shift = travelAt(a, clock.current.seconds);
+      fx += (a.position[0] + shift.x) / subjects.length;
+      fz += (a.position[2] + shift.z) / subjects.length;
+    }
     const height = focus ? bodyTypeOf(focus.assetId).heightMul * (focus.scaleXYZ?.[1] ?? focus.scale) : 1;
     const baseY = focus?.position[1] ?? 0;
     const targetY = baseY + (def.targetY ?? 1.1) * height;
@@ -877,11 +877,12 @@ export function DirectorStageOverlay() {
     const onDraggingChanged = (e: { value: boolean }) => {
       const cc = cameraControlsRef.current;
       if (cc) cc.enabled = !e.value;
+      if (e.value && selection.kind === 'actor' && clock.current.playing) freeze();
       if (!e.value) persistSelectedTransform();
     };
     tc.addEventListener('dragging-changed', onDraggingChanged);
     return () => tc.removeEventListener('dragging-changed', onDraggingChanged);
-  }, [selection, persistSelectedTransform]);
+  }, [selection, persistSelectedTransform, freeze]);
 
   /** ====== View restoration / reset ====== */
 
@@ -2041,14 +2042,14 @@ function ActorPanel({
 
       <div key={mainTab} className="min-h-0 overflow-y-auto">
       {mainTab === 'motion'
-        ? <MotionPicker clips={clips} unavailable={unavailable} value={actor.motion} zh={language==='zh'}
-          onChange={motion => {
+        ? <MotionPicker clips={clips} unavailable={unavailable} actor={actor} zh={language==='zh'}
+          onChange={(motion, yaw) => {
             if (!motion) {
               onUpdate({motion:undefined, pose:actor.manualPose ?? POSE_PRESETS['站立'], manualPose:undefined});
               return;
             }
             showTimeline();
-            onUpdate(actor.motion?.clip === motion.clip ? {motion} : {
+            onUpdate(actor.motion?.clip === motion.clip ? (yaw === undefined ? {motion} : {motion,rotationY:yaw}) : {
               motion, pose:{}, manualPose:actor.manualPose ?? actor.pose,
             });
           }}/>
@@ -2113,7 +2114,7 @@ function ActorPropertiesContent({ actor, onUpdate }: {
       </Field>
 
       {/* 位置 */}
-      <Field label={language === 'zh' ? '位置' : 'Position'}>
+      <Field label={travelOf(actor.motion) ? (language === 'zh' ? '走位起点' : 'Path start') : (language === 'zh' ? '位置' : 'Position')}>
         <Vec3Input
           value={actor.position}
           onChange={(v) => onUpdate({ position: v })}

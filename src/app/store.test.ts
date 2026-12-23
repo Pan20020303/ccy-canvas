@@ -2353,7 +2353,7 @@ describe("keyboard shortcuts + undo/redo/delete", () => {
     useStore.getState().undoCanvas();
     expect(useStore.getState().redoStack.length).toBeGreaterThan(0);
     // Any node change (a fresh edit) invalidates redo.
-    useStore.getState().onNodesChange([{ type: "add", item: { id: "kbd-b", type: "textNode", position: { x: 10, y: 10 }, data: {} } } as never]);
+    useStore.getState().onNodesChange([{ type: "add", id: "kbd-b", item: { id: "kbd-b", type: "textNode", position: { x: 10, y: 10 }, data: {} } }]);
     expect(useStore.getState().redoStack.length).toBe(0);
   });
 });

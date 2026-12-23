@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { POSE_PRESETS } from './director-actors';
+import { travelClipTime } from './director-motion';
 import { createDirectorRig, directorClips, type DirectorRig } from './director-rig';
 
 let model: GLTF;
@@ -94,6 +95,21 @@ describe('director rig with bundled Xbot', () => {
     expect(Math.max(...y) - Math.min(...y)).toBeGreaterThan(0.02);
     expect(root.position.toArray()).toEqual([7, 0, -3]);
     expect(root.rotation.y).toBe(0.9);
+  });
+
+  it.each([
+    ['walk', 0.64, 0.96],
+    ['run', 1.08, 1.44],
+  ] as const)('keeps the planted toe nearly fixed in world space during %s travel', (clip, from, to) => {
+    const {root, apply} = actor();
+    const duration = model.animations.find(c => c.name === clip)!.duration;
+    const foot = (distance: number) => {
+      const motion = {clip, loop: true, speed: 1, offset: 0};
+      root.position.z = distance;
+      apply({}, clip, travelClipTime(motion, duration, distance, 1), 1);
+      return position(root, 'LeftToe_End');
+    };
+    expect(foot(from).distanceTo(foot(to))).toBeLessThan(0.04);
   });
 
   it('lowers both arms, flexes both elbows forward and scales the head independently', () => {

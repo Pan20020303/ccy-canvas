@@ -4,7 +4,7 @@ import { useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import { bodyTypeOf, DEFAULT_POSE, MODEL_URL, POSE_PRESETS, type ActorTransform } from './director-actors';
 import { directorClips, createDirectorRig } from './director-rig';
-import { motionTime, TAKE_LENGTH, type Clip, type StageClock } from './director-motion';
+import { motionTime, TAKE_LENGTH, travelAt, travelClipTime, travelOf, type Clip, type StageClock } from './director-motion';
 
 const PI = Math.PI;
 
@@ -22,7 +22,9 @@ type BodyProps = {
   onClips: (clips: Clip[]) => void;
 };
 
-function SkinnedBody({actor, clock, frames, onClips}: BodyProps) {
+function SkinnedBody({actor, clock, frames, onClips, travelGroup}: BodyProps & {
+  travelGroup: React.RefObject<THREE.Group | null>;
+}) {
   const {scene, animations} = useGLTF(MODEL_URL);
   const clips = useMemo(()=>directorClips(animations),[animations]);
   const body = bodyTypeOf(actor.assetId);
@@ -43,9 +45,20 @@ function SkinnedBody({actor, clock, frames, onClips}: BodyProps) {
   }, [scene, animations, clips, onClips]);
   const clip = clips.find(c=>c.name===actor.motion?.clip);
   const draw = React.useCallback(() => {
-    const time = clip && actor.motion ? motionTime(actor.motion, clip.duration, clock.current.seconds) : 0;
+    const { seconds } = clock.current;
+    let time = 0;
+    const travel = clip && travelOf(actor.motion) ? travelAt(actor, seconds) : undefined;
+    travelGroup.current?.position.set(travel?.x ?? 0, 0, travel?.z ?? 0);
+    if (actor.motion && clip) {
+      if (travel) {
+        const depth = body.widthMul * (actor.scaleXYZ?.[2] ?? actor.scale);
+        time = travelClipTime(actor.motion, clip.duration, travel.distance, depth);
+      } else {
+        time = motionTime(actor.motion, clip.duration, seconds);
+      }
+    }
     instance.current?.apply(actor.pose ?? {}, clip?.name, time, body.headBoost);
-  }, [actor.pose, actor.motion, clip, body.headBoost, clock]);
+  }, [actor, clip, body, clock, travelGroup]);
   useLayoutEffect(() => {
     instance.current?.setColor(actor.color || body.defaultColor);
     draw();
@@ -78,21 +91,41 @@ export function DirectorActor({selected, onSelect, labelScale, onFail, ...props}
   const {actor} = props;
   const body = bodyTypeOf(actor.assetId);
   const group = useRef<THREE.Group>(null);
+  // The gizmo edits the inner anchor. Its parent carries just the sampled
+  // world-space offset, which readTransform must never save to the actor.
+  const travelGroup = useRef<THREE.Group>(null);
+  const travel = travelOf(actor.motion);
+  const offset = travelAt(actor, props.clock.current.seconds);
   const fallback = <StaticBody actor={actor}/>;
-  return <group ref={group} name={'stage-actor-'+actor.id} position={actor.position}
-    rotation={actor.rotation ?? [0,actor.rotationY,0]} scale={actor.scaleXYZ ?? actor.scale}
-    onClick={event=>{event.stopPropagation(); if(group.current)onSelect(actor.id,group.current)}}>
-    <group scale={[body.widthMul,body.heightMul,body.widthMul]}>
-      <ModelBoundary fallback={fallback} onFail={onFail}>
-        <Suspense fallback={fallback}><SkinnedBody {...props}/></Suspense>
-      </ModelBoundary>
+  return <>
+    {selected && travel && travel.distance > 0 && <group name="stage-helper-travel"
+      position={[actor.position[0], actor.position[1] + 0.01, actor.position[2]]} rotation={[0, actor.rotation?.[1] ?? actor.rotationY, 0]}>
+      <mesh position={[0, 0, travel.distance / 2]} rotation={[-PI/2, 0, 0]} raycast={() => null}>
+        <planeGeometry args={[0.025, travel.distance]} />
+        <meshBasicMaterial color="#c4b5fd" side={THREE.DoubleSide} />
+      </mesh>
+      <mesh position={[0, 0, travel.distance]} rotation={[-PI/2, 0, 0]} raycast={() => null}>
+        <ringGeometry args={[0.12, 0.15, 24]} />
+        <meshBasicMaterial color="#c4b5fd" side={THREE.DoubleSide} />
+      </mesh>
+    </group>}
+    <group ref={travelGroup} position={[offset.x,0,offset.z]}>
+      <group ref={group} name={'stage-actor-'+actor.id} position={actor.position}
+        rotation={actor.rotation ?? [0,actor.rotationY,0]} scale={actor.scaleXYZ ?? actor.scale}
+        onClick={event=>{event.stopPropagation(); if(group.current)onSelect(actor.id,group.current)}}>
+        <group scale={[body.widthMul,body.heightMul,body.widthMul]}>
+          <ModelBoundary fallback={fallback} onFail={onFail}>
+            <Suspense fallback={fallback}><SkinnedBody {...props} travelGroup={travelGroup}/></Suspense>
+          </ModelBoundary>
+        </group>
+        <mesh name="stage-helper-ring" position={[0,0.004,0]} rotation={[-PI/2,0,0]}>
+          <ringGeometry args={selected ? [0.23,0.26,48] : [0.22,0.23,48]}/>
+          <meshBasicMaterial color={selected?'#c4b5fd':'#a78bfa'} transparent opacity={selected?0.95:0.45} side={THREE.DoubleSide}/>
+        </mesh>
+        <Billboard text={actor.label} position={[0,2.1*body.heightMul,0]} scale={labelScale}/>
+      </group>
     </group>
-    <mesh name="stage-helper-ring" position={[0,0.004,0]} rotation={[-PI/2,0,0]}>
-      <ringGeometry args={selected ? [0.23,0.26,48] : [0.22,0.23,48]}/>
-      <meshBasicMaterial color={selected?'#c4b5fd':'#a78bfa'} transparent opacity={selected?0.95:0.45} side={THREE.DoubleSide}/>
-    </mesh>
-    <Billboard text={actor.label} position={[0,2.1*body.heightMul,0]} scale={labelScale}/>
-  </group>;
+  </>;
 }
 
 /** 文字浮标 —— 永远朝向相机. scale ≤ 0 表示隐藏(标签设置里的开关/字号都走它). */

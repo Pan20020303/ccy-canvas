@@ -1,4 +1,4 @@
-import type { Node, NodeChange, NodePositionChange, XYPosition } from '@xyflow/react';
+import type { Node, NodeChange, PositionChange, XYPosition } from '@xyflow/react';
 
 export type GuideLine = { orientation: 'h' | 'v'; pos: number; from: number; to: number };
 
@@ -114,7 +114,7 @@ export function snapCanvasChanges(changes: NodeChange[], nodes: Node[], options:
   guides: GuideLine[];
 } {
   if (!options.enabled) return { changes, guides: [] };
-  const primary = changes.find((change): change is NodePositionChange & { position: XYPosition } =>
+  const primary = changes.find((change): change is PositionChange & { position: XYPosition } =>
     change.type === 'position' && change.position != null && typeof change.dragging === 'boolean',
   );
   const node = primary && nodes.find(candidate => candidate.id === primary.id);
@@ -123,7 +123,7 @@ export function snapCanvasChanges(changes: NodeChange[], nodes: Node[], options:
   const zoom = Number.isFinite(options.zoom) && options.zoom > 0 ? options.zoom : 1;
   const strength = Number.isFinite(options.strength) ? Math.min(12, Math.max(1, options.strength)) : 3;
   const threshold = strength / zoom;
-  const movingIds = new Set(changes.filter((change): change is NodePositionChange =>
+  const movingIds = new Set(changes.filter((change): change is PositionChange =>
     change.type === 'position' && change.dragging != null,
   ).map(change => change.id));
   const others = nodes.filter(other => !movingIds.has(other.id) && !(node.selected && other.selected));

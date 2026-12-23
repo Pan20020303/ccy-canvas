@@ -7,7 +7,8 @@ const mocks = vi.hoisted(() => ({ state: {} as any, flow: {} as any, queue: vi.f
 vi.mock('../store', () => ({ useStore: Object.assign((selector: any) => selector(mocks.state), { getState: () => mocks.state }) }));
 vi.mock('@xyflow/react', () => {
   const api = { getState: () => mocks.flow, subscribe: (callback: any) => { mocks.listener = callback; return () => { mocks.listener = undefined; }; } };
-  return { useStoreApi: () => api };
+  const flowApi = { nodesStore: api, viewportStore: api };
+  return { useReactFlowStoreApi: () => flowApi };
 });
 vi.mock('../canvas-media-preload', async importOriginal => ({ ...(await importOriginal<object>()), runImagePreloadQueue: mocks.queue }));
 import { CanvasLoader } from './CanvasLoader';

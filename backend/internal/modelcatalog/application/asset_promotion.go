@@ -33,9 +33,6 @@ func (s *Service) PromoteStagedAssetForLog(ctx context.Context, p AssetPersistPa
 	if err := s.repo.MarkGenerationLogAssetReady(ctx, p.LogID, url, 0); err != nil {
 		return err
 	}
-	if s.cache != nil {
-		s.cache.Delete(ctx, generationTaskCacheKey(p.LogID))
-	}
 	if url != p.StagingURL {
 		_ = os.Remove(p.StagingPath)
 	}

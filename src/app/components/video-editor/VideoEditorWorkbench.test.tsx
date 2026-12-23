@@ -160,11 +160,13 @@ it('drags a clip vertically onto another track without changing its start',async
  const target=document.querySelector('[data-video-track="2"]')!;
  vi.spyOn(target,'getBoundingClientRect').mockReturnValue({top:100,bottom:164,height:64} as DOMRect);
  const clip=document.querySelector('[data-video-track="0"] .ve-clip')!;
- const pointer=async(type:string,y:number,target:EventTarget)=>act(async()=>{
+ const pointer=async(type:string,y:number,target:EventTarget,pointerId=2)=>act(async()=>{
   const e=new MouseEvent(type,{clientX:80,clientY:y,button:0,bubbles:true,cancelable:true});
-  Object.defineProperty(e,'pointerId',{value:2});target.dispatchEvent(e);
+  Object.defineProperty(e,'pointerId',{value:pointerId});target.dispatchEvent(e);
  });
- await pointer('pointerdown',250,clip);await pointer('pointermove',125,window);await pointer('pointerup',125,window);
+ await pointer('pointerdown',250,clip);
+ await pointer('pointerup',250,window,3); // A second pointer cannot finish this drag.
+ await pointer('pointermove',125,window);await pointer('pointerup',125,window);
  expect(latest().clips[0]).toMatchObject({at:2,track:2});
  expect(document.querySelector('[data-video-track="2"] .ve-clip')).not.toBeNull();
  await click('撤销');expect(latest().clips[0]).toMatchObject({at:2,track:0});

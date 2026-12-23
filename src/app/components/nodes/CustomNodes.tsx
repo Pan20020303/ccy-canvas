@@ -1937,7 +1937,7 @@ const PromptPanel = ({
                 type="button"
                 onClick={(event) => {
                   event.stopPropagation();
-                  onEdgesChange([{ id: up.edgeId, type: 'remove' }] as never);
+                  onEdgesChange([{ id: up.edgeId, type: 'remove' }]);
                 }}
                 onMouseDown={event => event.preventDefault()}
                 className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-rose-500 text-white opacity-0 shadow transition group-hover/ref:opacity-100 hover:bg-rose-400"
@@ -2000,7 +2000,7 @@ const PromptPanel = ({
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
-                onEdgesChange([{ id: up.edgeId, type: 'remove' }] as never);
+                onEdgesChange([{ id: up.edgeId, type: 'remove' }]);
               }}
               className="shrink-0 flex h-4 w-4 items-center justify-center rounded-full text-neutral-500 opacity-0 transition group-hover/ref:opacity-100 hover:bg-rose-500/20 hover:text-rose-300"
               title={language === 'zh' ? '移除引用' : 'Disconnect reference'}

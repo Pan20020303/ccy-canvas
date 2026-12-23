@@ -4,7 +4,7 @@ import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
-import { canvasDevBridge } from "./scripts/canvas-cli/vite-canvas-dev";
+import { canvasDevBridge } from "./scripts/canvas-cli/vite-canvas-dev.ts";
 
 // Newest release (version + 大白话 notes) from src/app/releases.json. The build
 // writes it to dist/version.json so a running (older) tab can detect a fresh

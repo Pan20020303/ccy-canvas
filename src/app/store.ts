@@ -11,11 +11,9 @@ import {
   Node,
   NodeChange,
   addEdge,
-  OnNodesChange,
-  OnEdgesChange,
+  NodeChangeset,
+  EdgeChangeset,
   OnConnect,
-  applyNodeChanges,
-  applyEdgeChanges,
 } from '@xyflow/react';
 
 import type { AppProviderConfig, GenerateResult } from './api/providerConfigs';
@@ -298,8 +296,8 @@ type AppState = {
   cancelCanvasReferencePick: () => void;
   nodes: Node[];
   edges: Edge[];
-  onNodesChange: OnNodesChange;
-  onEdgesChange: OnEdgesChange;
+  onNodesChange: (changes: NodeChange[] | NodeChangeset<Node>) => void;
+  onEdgesChange: (changes: EdgeChange[] | EdgeChangeset<Edge>) => void;
   onConnect: OnConnect;
   addNode: (node: Node) => void;
   tasks: Task[];
@@ -2246,8 +2244,13 @@ export const useStore = create<AppState>()(persist((set, get) => ({
   redoStack: [],
   copiedCanvasSelection: null,
 
-  onNodesChange: (changes: NodeChange[]) => {
+  onNodesChange: (input) => {
+    const batch = Array.isArray(input) ? new NodeChangeset<Node>(input) : input;
+    const changes = Array.isArray(input) ? input : input.toArray();
     set((state) => {
+      if (changes.length === 0) return state;
+      if (computeActiveProjectReadOnly(state) && changes.some(change =>
+        change.type !== 'select' && !(change.type === 'dimensions' && !change.setAttributes))) return state;
       const removedIds = new Set<string>();
       for (const change of changes) {
         if (change.type === 'remove') {
@@ -2255,7 +2258,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
           removedIds.add(change.id);
         }
       }
-      const changedNodes = applyNodeChanges(changes, state.nodes);
+      const changedNodes = batch.applyTo(state.nodes);
       const edges = removedIds.size === 0 ? state.edges
         : state.edges.filter(edge => !removedIds.has(edge.source) && !removedIds.has(edge.target));
       const nodes = removedIds.size === 0 ? changedNodes
@@ -2310,14 +2313,18 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     };
   }),
 
-  onEdgesChange: (changes: EdgeChange[]) => {
+  onEdgesChange: (input) => {
+    const batch = Array.isArray(input) ? new EdgeChangeset<Edge>(input) : input;
+    const changes = Array.isArray(input) ? input : input.toArray();
     set((state) => {
+      if (changes.length === 0) return state;
       if (changes.every(change => change.type === 'select')) {
-        const edges = applyEdgeChanges(changes, state.edges);
+        const edges = batch.applyTo(state.edges);
         retainCanvasArrayToken(state.edges, edges);
         return { edges };
       }
-      const edges = sanitizeCanvasEdges(applyEdgeChanges(changes, state.edges));
+      if (computeActiveProjectReadOnly(state)) return state;
+      const edges = sanitizeCanvasEdges(batch.applyTo(state.edges));
       const nodes = reconcileReferenceConnectionEdits(state.nodes, state.edges, edges);
       const captured = shouldCaptureEdgeChangesForUndo(changes);
       const undoStack = captured ? pushUndoState(state) : state.undoStack;
@@ -3874,30 +3881,27 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     }
   },
   updateNodeGenerationParams: (nodeId, patch, options) => set((state) => {
-    const undoStack = pushUndoState(state);
-    const nodes = state.nodes.map((node) => (
-      node.id !== nodeId
-        ? node
-        : {
-            ...node,
-            data: {
-              ...(node.data ?? {}),
-              generationParams: {
-                ...((node.data as Record<string, unknown> | undefined)?.generationParams as NodeGenerationParams | undefined),
-                ...patch,
-              },
-            },
-          }
-    ));
-    const target = nodes.find(node => node.id === nodeId);
-    const serviceType = generationServiceForNode(target?.type);
-    if (serviceType && options?.remember !== false) {
-      useCanvasPreferences.getState().rememberGenerationParams(serviceType, target!.data.generationParams as NodeGenerationParams);
+    if (computeActiveProjectReadOnly(state)) return state;
+    const index = state.nodes.findIndex(node => node.id === nodeId);
+    if (index === -1) return state;
+    const target = state.nodes[index];
+    const current = target.data.generationParams as NodeGenerationParams | undefined;
+    const generationParams = { ...current, ...patch };
+    const serviceType = generationServiceForNode(target.type);
+    // Opening a legacy node may fill missing defaults. That must not undo
+    // the last drag or discard the redo stack when the panel remounts.
+    const userEdit = options?.remember !== false;
+    if (serviceType && userEdit) {
+      useCanvasPreferences.getState().rememberGenerationParams(serviceType, generationParams);
     }
+    if ((Object.keys(patch) as (keyof NodeGenerationParams)[]).every(key => Object.is(current?.[key], patch[key]))) return state;
+    const nodes = state.nodes.slice();
+    nodes[index] = { ...target, data: { ...target.data, generationParams } };
     const projectStateById = syncActiveProjectState(state, { nodes }).projectStateById;
     return {
       nodes,
-      undoStack,
+      undoStack: userEdit ? pushUndoState(state) : state.undoStack,
+      redoStack: userEdit ? [] : state.redoStack,
       projectStateById,
       ...syncActiveSpaceSnapshot(state, { projectStateById }),
     };

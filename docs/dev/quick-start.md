@@ -3,9 +3,13 @@
 ## Prerequisites
 
 - Docker Desktop
-- Go 1.26+
-- Node.js 20+
+- Go 1.27 with the latest patch
+- Node.js 26 LTS (24 LTS is also supported)
 - npm
+
+Run `npm ci` from the repository root before first use. The provider runner also
+depends on Node and the installed `typescript-runtime` package. See
+[runtime maintenance](../maintenance.md) for version and release checks.
 
 ## One-Command Local Startup
 

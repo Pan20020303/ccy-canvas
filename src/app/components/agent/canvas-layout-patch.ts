@@ -1,8 +1,8 @@
-import type { Node, NodePositionChange } from "@xyflow/react";
+import type { Node, PositionChange } from "@xyflow/react";
 import type { CanvasPatch } from "../../api/agent-run";
 
 /** Validate the whole layout before applying anything; manual edits win. */
-export function layoutPositionChanges(nodes: Node[], patch: Extract<CanvasPatch, {op:"move_nodes"}>): NodePositionChange[] {
+export function layoutPositionChanges(nodes: Node[], patch: Extract<CanvasPatch, {op:"move_nodes"}>): PositionChange[] {
   if (!patch.moves.length || patch.moves.length > 200) throw new Error("布局节点数量无效");
   const byId=new Map(nodes.map(node=>[node.id,node]));
   const seen=new Set<string>();

@@ -1,20 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import type { Node, NodeChange, NodePositionChange } from '@xyflow/react';
+import type { Node, NodeChange, PositionChange } from '@xyflow/react';
 import { snapCanvasChanges, type CanvasSnapOptions } from './canvas-snapping';
 
 const node = (id: string, x: number, y: number, selected = false): Node => ({
   id, position: { x, y }, width: 100, height: 100, selected, data: {},
 });
-const position = (id: string, x: number, y: number, dragging = true): NodePositionChange => ({
+const position = (id: string, x: number, y: number, dragging = true): PositionChange => ({
   type: 'position', id, position: { x, y }, dragging,
 });
 const defaults: CanvasSnapOptions = { enabled: true, showGuides: true, strength: 3, gridGap: 24, zoom: 1 };
 const moving = node('moving', 0, 0);
 const target = node('target', 100, 400);
-function resolve(change: NodePositionChange, options: Partial<CanvasSnapOptions> = {}, others = [target]) {
+function resolve(change: PositionChange, options: Partial<CanvasSnapOptions> = {}, others = [target]) {
   return snapCanvasChanges([change], [moving, ...others], { ...defaults, ...options });
 }
-const firstPosition = (result: ReturnType<typeof snapCanvasChanges>) => (result.changes[0] as NodePositionChange).position;
+const firstPosition = (result: ReturnType<typeof snapCanvasChanges>) => (result.changes[0] as PositionChange).position;
 
 describe('one master switch for canvas snapping', () => {
   it.each([true, false])('does not move nodes with guides enabled when snapping is off (dragging=%s)', dragging => {

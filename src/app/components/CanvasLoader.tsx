@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useStoreApi } from "@xyflow/react";
+import { useReactFlowStoreApi } from "@xyflow/react";
 
 import ccyLogo from "../../imports/logo.png";
 import { rememberMediaDims } from "../media-dims";
@@ -18,7 +18,7 @@ const projectKeyOf = (state: ReturnType<typeof useStore.getState>) =>
 export function CanvasLoader() {
   const projectKey = useStore(projectKeyOf);
   const syncing = useStore(state => state.backendSyncing);
-  const flowStore = useStoreApi();
+  const flowStore = useReactFlowStoreApi();
   const [visible, setVisible] = useState(syncing);
   const [mounted, setMounted] = useState(true);
   const [progress, setProgress] = useState(0);
@@ -48,16 +48,17 @@ export function CanvasLoader() {
           if (projectKeyOf(state) !== projectKey || state.backendSyncing || state.canvasHydrated === false) return;
           const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
           if (connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType ?? '')) return;
-          const flow = flowStore.getState();
+          const flow = flowStore.viewportStore.getState();
+          const { nodeLookup } = flowStore.nodesStore.getState();
           // Moving/resizing the viewport makes the remaining entry candidates
           // stale. Stop this optional queue; visible nodes load themselves.
-          unsubscribeViewport = flowStore.subscribe((next, previous) => {
+          unsubscribeViewport = flowStore.viewportStore.subscribe((next, previous) => {
             if (next.width !== previous.width || next.height !== previous.height ||
               next.transform.some((value, index) => value !== previous.transform[index])) controller.abort();
           });
           const requested = new Set(Array.from(document.images, image => image.currentSrc || image.src));
           const targets = collectImagePreloadTargets(state.nodes.map(node => {
-            const internal = flow.nodeLookup.get(node.id);
+            const internal = nodeLookup.get(node.id);
             return { ...node, measured: internal?.measured ?? node.measured };
           }), { x: flow.transform[0], y: flow.transform[1], zoom: flow.transform[2], width: flow.width, height: flow.height }, 8)
             .filter(target => !requested.has(new URL(target.requestUrl, document.baseURI).href));

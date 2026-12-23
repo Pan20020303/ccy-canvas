@@ -74,7 +74,10 @@ def main():
     shutil.copytree(SOURCE / 'dist', baseline / 'dist')
     shutil.copytree(SOURCE / 'backend/db/migrations', baseline / 'migrations')
     shutil.copytree(SOURCE / 'backend/scripts', baseline / 'backend/scripts')
-    shutil.copytree(SOURCE / 'node_modules/typescript', baseline / 'node_modules/typescript')
+    # Legacy deployments import "typescript". New runners use an explicit
+    # transpileModule-compatible package alongside the native frontend tsc.
+    runtime = 'typescript-runtime' if (SOURCE / 'node_modules/typescript-runtime').is_dir() else 'typescript'
+    shutil.copytree(SOURCE / 'node_modules' / runtime, baseline / 'node_modules' / runtime)
     shutil.copytree(SOURCE / 'dist/assets', root / 'assets')
     metadata = {'commit': 'legacy', 'source_commit': (SOURCE / 'RELEASE_COMMIT').read_text().strip()}
     release.atomic_json(baseline / 'release.json', metadata)
