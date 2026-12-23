@@ -276,6 +276,9 @@ def unpack(stream, destination, digest):
                     with bundle.extractfile(member) as source, path.open('wb') as output:
                         shutil.copyfileobj(source, output)
                     path.chmod(0o755 if Path(member.name).as_posix() == 'bin/ccy-canvas-api' else 0o644)
+        # mkdtemp starts with 0700. Published releases contain no credentials;
+        # the unprivileged service and Nginx must be able to traverse this root.
+        destination.chmod(0o755)
 
 
 def validate_artifact_url(url):

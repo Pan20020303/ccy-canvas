@@ -39,6 +39,8 @@
 - 配置：`/etc/ccy-cicd.json`；备份：`/var/backups/ccy-cicd`，保留两份发布前快照。
 - 日志：GitHub Actions 发布日志，以及两个 systemd 服务日志。
 
+Nginx 的 CCY `server` 块包含 `/etc/nginx/snippets/ccy-performance.conf`，对应本目录的 `nginx-performance.conf`。首次安装复制该文件，并为画布 JSON 与脚本启用 gzip；媒体文件和 SSE 不参与压缩。已有部署可复制该配置片段、在 CCY `server` 块中添加 include，执行 `nginx -t` 后 reload。应用发布保留现有 TLS、代理及压缩配置。
+
 部署公钥使用 SSH 强制命令，不能用于普通 shell。主机公钥预先登记在 GitHub Secret 中；发布时不临时信任网络扫描结果。
 
 ## 初始化与演练

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Suspense, useEffect } from "react";
 import { RouterProvider } from "react-router";
 import { Toaster } from "sonner";
 
@@ -26,7 +26,9 @@ export default function App() {
     <AuthProvider>
       <ThemeSync />
       <UpdatePrompt />
-      <RouterProvider router={router} />
+      <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-[#16181c] text-neutral-400" role="status">加载中…</div>}>
+        <RouterProvider router={router} />
+      </Suspense>
       <Toaster
         position="top-center"
         theme="dark"

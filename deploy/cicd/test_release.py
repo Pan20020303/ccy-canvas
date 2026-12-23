@@ -115,6 +115,7 @@ class ReleaseTests(unittest.TestCase):
             root = Path(temporary)
             release.unpack(io.BytesIO(data), root, hashlib.sha256(data).hexdigest())
             self.assertEqual((root / 'bin/ccy-canvas-api').stat().st_mode & 0o777, 0o755)
+            self.assertEqual(root.stat().st_mode & 0o777, 0o755)
 
     def test_nginx_changes_only_canvas_upstreams(self):
         with tempfile.TemporaryDirectory() as temporary:

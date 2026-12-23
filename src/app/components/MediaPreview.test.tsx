@@ -67,7 +67,9 @@ describe('production canvas preview wiring', () => {
   it('downloads the actual switched file through the production callback, preserving extension', async () => {
     await openNode('referenceImageNode'); await click('referenceVideoNode');
     await click('下载原文件');
-    expect(fetchMock).toHaveBeenCalledWith('/test/referenceVideoNode.webm', { credentials: 'include' });
+    expect(fetchMock).toHaveBeenCalledWith('/test/referenceVideoNode.webm', expect.objectContaining({
+      credentials: 'include', headers: { Range: 'bytes=0-1048575' },
+    }));
     expect(saves).toEqual(['referenceVideoNode.webm']);
   });
   it('surfaces production download failures in the new viewer without saving an error page', async () => {

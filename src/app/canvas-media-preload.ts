@@ -73,8 +73,9 @@ export function collectImagePreloadTargets(nodes: PreloadNode[], viewport: Prelo
     const source = original ?? [data.poster, data.thumbnail].find(url => isImageCandidate(url) && url !== data.url);
     if (!isImageCandidate(source)) continue;
     const sourceUrl = extractOriginalMediaUrl(source);
-    const hasDimensions = Number(data.mediaWidth) > 0 && Number(data.mediaHeight) > 0;
-    const measureOriginal = original !== null && !hasDimensions;
+    // Metadata discovery must not start a second, full-size download beside
+    // the tile's thumbnail. Original dimensions are measured on explicit open.
+    const measureOriginal = false;
     let target = targets.get(sourceUrl);
     if (!target) {
       if (targets.size >= Math.max(0, limit)) continue;
@@ -85,9 +86,7 @@ export function collectImagePreloadTargets(nodes: PreloadNode[], viewport: Prelo
     target.owners.push({ nodeId: node.id, url: source, measureOriginal });
   }
   for (const target of targets.values()) {
-    // Never persist a resized proxy thumbnail's dimensions as original media
-    // dimensions. Only missing image metadata justifies an original-size load.
-    target.requestUrl = toRenderableMediaUrl(target.sourceUrl, target.measureOriginal ? undefined : { thumbWidth: 720 });
+    target.requestUrl = toRenderableMediaUrl(target.sourceUrl, { thumbWidth: 720 });
   }
   return [...targets.values()];
 }

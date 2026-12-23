@@ -105,6 +105,21 @@ func TestLocalThumbnailVersionedCacheAndOriginalUnchanged(t *testing.T) {
 	}
 }
 
+func TestLocalThumbnailUsesConfiguredWritableCache(t *testing.T) {
+	dir, original := fixtureMedia(t, "photo.png", 1600, 900)
+	cache := t.TempDir()
+	t.Setenv("MEDIA_CACHE_DIR", cache)
+	handler := NewLocalMediaHandler(dir).(*LocalMediaHandler)
+	if handler.cacheDir != filepath.Join(cache, "thumbnails") {
+		t.Fatalf("thumbnail cache escaped configured directory: %s", handler.cacheDir)
+	}
+	lookup := requestMedia(handler, "/uploads/photo.png?w=720")
+	preview := requestMedia(handler, lookup.Header().Get("Location"))
+	if preview.Code != 200 || preview.Header().Get("X-Thumbnail-Fallback") != "" || preview.Body.Len() >= len(original) {
+		t.Fatalf("thumbnail unexpectedly returned full original: status=%d bytes=%d", preview.Code, preview.Body.Len())
+	}
+}
+
 func TestLocalThumbnailRejectsTraversalAndEscapingSymlinks(t *testing.T) {
 	dir, _ := fixtureMedia(t, "photo.png", 4, 4)
 	handler := NewLocalMediaHandler(dir)

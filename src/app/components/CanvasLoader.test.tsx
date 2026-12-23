@@ -63,12 +63,12 @@ it('aborts the old project and never applies its delayed dimensions to a new pro
   expect(mocks.updateNodeData).not.toHaveBeenCalled();
 });
 
-it('persists measured original image dimensions but refuses a changed source or an existing size', async () => {
+it('warms a thumbnail without forcing an original download or saving thumbnail dimensions', async () => {
   await render(); await frames();
   const [targets, options] = mocks.queue.mock.calls[0];
-  expect(targets[0].requestUrl).not.toContain('&w=');
+  expect(targets[0].requestUrl).toContain('&w=720');
   options.onLoaded(targets[0], { width: 4000, height: 2000 });
-  expect(mocks.updateNodeData).toHaveBeenCalledWith('image', { mediaWidth: 4000, mediaHeight: 2000 });
+  expect(mocks.updateNodeData).not.toHaveBeenCalled();
   mocks.updateNodeData.mockClear();
   mocks.state.nodes[0].data = { url: '/replacement.png' };
   options.onLoaded(targets[0], { width: 4000, height: 2000 });

@@ -127,6 +127,21 @@ describe('image results gallery', () => {
 });
 
 describe('generated image node entry points', () => {
+  it.each(['imageNode', 'referenceImageNode'] as const)('%s never stores thumbnail pixels as original dimensions', async type => {
+    const url = '/uploads/source-photo.png';
+    const node = { id: 'dimension-test', type, position: { x: 0, y: 0 }, data: { url, status: 'done' } };
+    useStore.setState({ nodes: [node] });
+    const Component = nodeTypes[type];
+    await act(async () => root.render(<ReactFlowProvider><Component id={node.id} data={node.data} selected={false} /></ReactFlowProvider>));
+    const image = host.querySelector<HTMLImageElement>(`img[src="${url}"]`)!;
+    expect(image).toBeTruthy();
+    image.src = url + '?w=768&v=thumbnail';
+    Object.defineProperties(image, { naturalWidth: { value: 768 }, naturalHeight: { value: 512 } });
+    await act(async () => image.dispatchEvent(new Event('load', { bubbles: true })));
+    expect(useStore.getState().nodes[0].data.mediaWidth).toBeUndefined();
+    expect(useStore.getState().nodes[0].data.mediaHeight).toBeUndefined();
+    expect(mediaDimCache.has(url)).toBe(false);
+  });
   it('uses the same gallery for ordinary models with only legacy image versions', async () => {
     const node = { id: 'legacy-image', type: 'imageNode', position: { x: 0, y: 0 }, selected: true,
       data: { url: images[0], status: 'done', model: 'gpt-image-2', activeVersionTimestamp: 20,

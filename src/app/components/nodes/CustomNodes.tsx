@@ -85,6 +85,7 @@ import { toRenderableMediaUrl, extractOriginalMediaUrl, isProxyMediaUrl, getRefe
 import { uploadFileWithProgress } from '../../api/projects';
 import { downloadMediaFile } from '../../media-download';
 import { rememberMediaDims, resolveMediaDims } from '../../media-dims';
+import { isOriginalImageResponse } from '../../media-measurement';
 import { renderMarkdown } from '../../markdown';
 import { copyTextToClipboard, copyWithToast } from '../../clipboard';
 import { AssetPickerModal, type PickedAsset } from '../AssetPickerModal';
@@ -5482,7 +5483,7 @@ function persistVideoPoster(src: string, dataUrl: string): Promise<string> {
 // HTTP cache (proxy sends Cache-Control: max-age) makes re-entry instant too.
 // The element is exposed via `videoRef` so frame-capture / hover-controls work.
 function SmartVideo({
-  src,
+  src: incomingSrc,
   poster,
   hovered: controlledHovered,
   videoRef: externalVideoRef,
@@ -5501,6 +5502,10 @@ function SmartVideo({
   const containerRef = useRef<HTMLDivElement>(null);
   const internalVideoRef = useRef<HTMLVideoElement | null>(null);
   const videoRef = externalVideoRef ?? internalVideoRef;
+  const [videoReady, setVideoReady] = useState(false);
+  const shownSource = useRef(incomingSrc);
+  const src = loadedMediaSource(shownSource.current, incomingSrc, videoReady);
+  shownSource.current = src;
   const [inView, setInView] = useState(false);
   const [internalHovered, setInternalHovered] = useState(false);
   const selfManageHover = controlledHovered === undefined;
@@ -5525,7 +5530,6 @@ function SmartVideo({
   // poster, so re-entering the viewport shows a cover instantly instead of a
   // blank box while the <video> re-buffers.
   const [capturedPoster, setCapturedPoster] = useState<string>(() => videoPosterCache.get(src) ?? '');
-  const [videoReady, setVideoReady] = useState(false);
   useEffect(() => { setCapturedPoster(videoPosterCache.get(src) ?? ''); }, [src]);
   useEffect(() => {
     setVideoReady(false);
@@ -5864,8 +5868,10 @@ export const ReferenceImageNode = ({ id, data: rawData, selected }: any) => {
   const displayName = getReferenceDisplayName(data);
   const updateNodeData = useStore((state) => state.updateNodeData);
   const mediaDims = resolveMediaDims(data);
+  const [tileAspect, setTileAspect] = useState<{ source: string; ratio: number } | null>(null);
+  const previewAspect = tileAspect && tileAspect.source === data.url ? tileAspect.ratio : null;
   const resolutionLabel = formatMediaResolution(mediaDims?.w, mediaDims?.h);
-  const mediaBox = mediaDims ? mediaBoxFromAspect(mediaDims.w / mediaDims.h) : null;
+  const mediaBox = mediaDims ? mediaBoxFromAspect(mediaDims.w / mediaDims.h) : previewAspect ? mediaBoxFromAspect(previewAspect) : null;
   const isPanorama = isLikelyPanoramaData(data);
   // 宫格切片:去 chrome(无标题、直角),让同组切片能边贴边无缝拼回原图。
   const isSlice = Boolean(data.sliceGrid);
@@ -5911,6 +5917,8 @@ export const ReferenceImageNode = ({ id, data: rawData, selected }: any) => {
             onLoad={(event) => {
               const { naturalWidth, naturalHeight } = event.currentTarget;
               if (naturalWidth && naturalHeight) {
+                setTileAspect({ source: data.url, ratio: naturalWidth / naturalHeight });
+                if (!isOriginalImageResponse(data.url, event.currentTarget.currentSrc || event.currentTarget.src)) return;
                 rememberMediaDims(data.url, naturalWidth, naturalHeight);
                 if (data.mediaWidth !== naturalWidth || data.mediaHeight !== naturalHeight) {
                   updateNodeData(id, { mediaWidth: naturalWidth, mediaHeight: naturalHeight });
@@ -6370,7 +6378,7 @@ const RenamableTextNode = ({ id, data: rawData, selected }: any) => {
  * - Clicking the fallback re-tries with a cache-busting query
  */
 function ResilientImage({
-  src,
+  src: incomingSrc,
   alt = "",
   className,
   onLoad,
@@ -6390,6 +6398,9 @@ function ResilientImage({
   const [failed, setFailed] = useState(false);
   const [useProxy, setUseProxy] = useState(Boolean(thumbWidth));
   const [loaded, setLoaded] = useState(false);
+  const shownSource = useRef(incomingSrc);
+  const src = loadedMediaSource(shownSource.current, incomingSrc, loaded);
+  shownSource.current = src;
   const [bust, setBust] = useState(0);
   const triedDirect = useRef(false);
   // 自动退避重试次数(across direct+proxy 之后的软重试)。刚生成成功的图常因
@@ -6861,9 +6872,11 @@ const RenamableImageNode = ({ id, data: rawData, selected }: any) => {
   // remount (re-entry, or onlyRenderVisibleElements culling during zoom) never
   // re-measures and the box never jumps.
   const dims = resolveMediaDims(data);
+  const [tileAspect, setTileAspect] = useState<{ source: string; ratio: number } | null>(null);
+  const previewAspect = tileAspect && tileAspect.source === data.url ? tileAspect.ratio : null;
   const genBox = dims
     ? mediaBoxFromAspect(dims.w / dims.h)
-    : mediaBoxFromAspect(parseAspectRatio(paramAspect));
+    : mediaBoxFromAspect(previewAspect ?? parseAspectRatio(paramAspect));
   // Aspect handed to derived (annotated) nodes so they open at the right size.
   const effectiveAspect = dims ? `${dims.w}:${dims.h}` : paramAspect;
   const isPanorama = isLikelyPanoramaData(data);
@@ -6992,6 +7005,8 @@ const RenamableImageNode = ({ id, data: rawData, selected }: any) => {
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     if (w > 0 && h > 0) {
+      setTileAspect({ source: data.url, ratio: w / h });
+      if (!isOriginalImageResponse(data.url, img.currentSrc || img.src)) return;
       rememberMediaDims(data.url, w, h);
       // A regenerated file can have a different ratio. Correct stale persisted
       // dimensions too, but never let an old image load overwrite a newer URL.
@@ -8288,7 +8303,7 @@ import { StickyNoteNode } from './StickyNoteNode';
 import { DirectorStageNode } from './DirectorStageNode';
 import { NodeVersionsBadge, NodeVersionsModal } from './NodeVersions';
 import type { NodeVersion } from '../../store';
-import { hasTaskPreview } from '../../media-result-state';
+import { hasTaskPreview, loadedMediaSource } from '../../media-result-state';
 import { CompositionPreviewNode } from './CompositionPreviewNode';
 import { LayerEditorNode } from './LayerEditorNode';
 import { VideoEditorNode } from './VideoEditorNode';
