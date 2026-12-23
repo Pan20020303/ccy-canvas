@@ -21,8 +21,10 @@ type TaskEvent struct {
 	// (wan2.7 组图 / n>1); ResultURL == ResultURLs[0]. Omitted for
 	// single-asset results.
 	ResultURLs []string `json:"result_urls,omitempty"`
-	ErrorMsg   string   `json:"error_msg"` // empty on success
-	DurationMs int      `json:"duration_ms"`
+	// Original zero-based slots, including sparse previews before the first result arrives.
+	ResultIndices []int  `json:"result_indices,omitempty"`
+	ErrorMsg      string `json:"error_msg"` // empty on success
+	DurationMs    int    `json:"duration_ms"`
 	// AssetTemporary mirrors GenerateResult.AssetTemporary: the delivered media
 	// is still on an expiring/auth-gated upstream URL (staging failed), so the
 	// frontend must re-host it client-side or the image dies ("成功但没有返图").
@@ -96,8 +98,7 @@ func NewTaskEventBus() *TaskEventBus {
 }
 
 // Subscribe registers a new subscriber for the given user and returns
-// it along with an unsubscribe function. Calling unsubscribe is safe
-// to do exactly once.
+// it along with an idempotent unsubscribe function.
 func (b *TaskEventBus) Subscribe(userID string) (*Subscriber, func()) {
 	sub := &Subscriber{ch: make(chan TaskEvent, 16)}
 	b.mu.Lock()
@@ -198,14 +199,8 @@ func (b *TaskEventBus) deliverLocal(userID string, event TaskEvent) {
 		return
 	}
 	b.mu.RLock()
-	set := b.subs[userID]
-	receivers := make([]*Subscriber, 0, len(set))
-	for sub := range set {
-		receivers = append(receivers, sub)
-	}
-	b.mu.RUnlock()
-
-	for _, sub := range receivers {
+	defer b.mu.RUnlock() // unsubscribe takes the write lock before closing
+	for sub := range b.subs[userID] {
 		select {
 		case sub.ch <- event:
 			// fast path: there's room

@@ -313,3 +313,36 @@ func TestLocalJPEGOrientationMatchesBrowserAndKeepsOriginal(t *testing.T) {
 		t.Fatal("EXIF original changed")
 	}
 }
+
+func TestColdThumbnailWaitsForDecoder(t *testing.T) {
+	dir, _ := fixtureMedia(t, "busy.png", 400, 300)
+	h := NewLocalMediaHandler(dir).(*LocalMediaHandler)
+	h.slots <- struct{}{}
+	h.slots <- struct{}{}
+	path := requestMedia(h, "/uploads/busy.png?w=256").Header().Get("Location")
+	time.AfterFunc(40*time.Millisecond, func() { <-h.slots })
+	if resp := requestMedia(h, path); resp.Code != 200 || resp.Header().Get("X-Thumbnail-Fallback") != "" {
+		t.Fatalf("did not wait for thumbnail: %v", resp.Header())
+	}
+}
+
+func TestPruneThumbnailCachePreservesOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"old.thumb", "new.thumb", "other.jpg", ".thumb-temp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("file"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	then := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "old.thumb"), then, then); err != nil {
+		t.Fatal(err)
+	}
+	pruneThumbnails(dir, 4)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 3 {
+		t.Fatal(entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "old.thumb")); !os.IsNotExist(err) {
+		t.Fatal("old derivative remains")
+	}
+}

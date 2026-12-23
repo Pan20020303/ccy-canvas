@@ -8,8 +8,9 @@ UPDATE generation_logs
 SET status = $2,
     result_url = $3,
     error_msg = $4,
-    duration_ms = $5
-WHERE id = $1;
+    duration_ms = $5,
+    cache_hit = $6
+WHERE id = $1 AND status IN ('pending','queued','running','retrying');
 
 -- name: ListGenerationLogs :many
 SELECT id, user_id, node_id, service_type, model, prompt, status, result_url, error_msg, duration_ms, cost, created_at
@@ -55,31 +56,26 @@ FROM generation_logs
 WHERE id = $1 AND user_id = $2;
 
 -- name: GetLatestGenerationLogsForUserNodes :many
--- For each (node_id) in the given list, return the most recent log row
--- owned by this user. Powers the frontend's reload-recovery polling:
--- when the browser doesn't have a task_id (e.g. after a refresh), it
--- batch-asks "what's the latest state for these N nodes I think are
--- still running?".
+-- Clones can share node IDs. Unscoped callers may recover only unscoped jobs.
 SELECT DISTINCT ON (node_id)
        id, user_id, node_id, service_type, model, prompt, status, result_url, error_msg, duration_ms, cost, created_at
 FROM generation_logs
 WHERE user_id = $1
   AND node_id = ANY($2::text[])
+  AND COALESCE(request_payload->>'project_id', request_payload->>'ProjectID', '') = $3::text
 ORDER BY node_id, created_at DESC;
 
 -- name: GetInflightGenerationLogByNode :one
--- 节点级在途去重：同一用户、同一节点、同一模型、同一提示词若已有在途任务
--- (pending/queued/running/retrying)，返回最近一条。用于挡「一段时间没返回就
--- 重发一条一样的请求」——图片/视频异步队列每次提交 request_id 都是新随机值，
--- 上面的 request_id 快路挡不住用户手动重发，这里按内容兜底避免重复 reserve/扣费。
--- 只匹配完全相同的请求（改提示词/换模型即视为新生成，不误挡 re-roll）。
-SELECT id, user_id, node_id, service_type, model, status, created_at
+-- Match the complete generation input, including provider and references.
+SELECT id
 FROM generation_logs
 WHERE user_id = $1
   AND node_id = $2
   AND service_type = $3
   AND model = $4
   AND prompt = $5
+  AND COALESCE(request_payload->>'project_id', request_payload->>'ProjectID', '') = $6::text
+  AND request_payload->>'_generation_input_key' = $7::text
   AND status IN ('pending', 'queued', 'running', 'retrying')
 ORDER BY created_at DESC
 LIMIT 1;

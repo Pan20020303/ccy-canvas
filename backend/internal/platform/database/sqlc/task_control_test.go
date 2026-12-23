@@ -277,7 +277,7 @@ func TestCancellationAndWorkerClaimCompeteOnTheSameRow(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			claimed, claimErr = q.ClaimGenerationExecution(context.Background(), taskTestUUID(1))
+			claimed, claimErr = q.ClaimGenerationExecution(context.Background(), taskTestUUID(1), false)
 		}()
 		close(start)
 		wg.Wait()
@@ -299,13 +299,13 @@ func TestCancellationAndWorkerClaimCompeteOnTheSameRow(t *testing.T) {
 func TestWorkerClaimRequiresDatabaseConfirmation(t *testing.T) {
 	db := taskTestDatabase("personal")
 	db.fail = "claim"
-	claimed, err := New(db).ClaimGenerationExecution(context.Background(), taskTestUUID(1))
+	claimed, err := New(db).ClaimGenerationExecution(context.Background(), taskTestUUID(1), false)
 	if err == nil || claimed {
 		t.Fatal("database failure cannot authorize provider execution")
 	}
 	db.fail = ""
 	db.state.row.Status = "cancelled"
-	claimed, err = New(db).ClaimGenerationExecution(context.Background(), taskTestUUID(1))
+	claimed, err = New(db).ClaimGenerationExecution(context.Background(), taskTestUUID(1), false)
 	if err != nil || claimed {
 		t.Fatal("cancelled task cannot execute on redelivery")
 	}

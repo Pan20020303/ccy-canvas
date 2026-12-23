@@ -1,3 +1,5 @@
+import { measureStage } from "../stage-timing";
+import { sessionRequest } from "../session-request";
 import { apiClient, resolveApiUrl } from "./client";
 
 // ---------------------------------------------------------------------------
@@ -84,9 +86,7 @@ export type UploadData = {
 // Projects
 // ---------------------------------------------------------------------------
 
-export function listProjects(): Promise<BackendProject[]> {
-  return apiClient.get<BackendProject[]>("/api/app/projects");
-}
+export const listProjects = sessionRequest(() => apiClient.get<BackendProject[]>("/api/app/projects"));
 
 export function createProject(name: string): Promise<BackendProject> {
   return apiClient.post<BackendProject>("/api/app/projects", { name });
@@ -230,7 +230,7 @@ export function deleteFolder(folderId: string): Promise<{ deleted: boolean }> {
 // ---------------------------------------------------------------------------
 
 export function getCanvas(projectId: string): Promise<CanvasData> {
-  return apiClient.get<CanvasData>(`/api/app/projects/${projectId}/canvas`);
+  return measureStage("canvas_fetch", () => apiClient.get<CanvasData>(`/api/app/projects/${projectId}/canvas`));
 }
 
 export function saveCanvas(

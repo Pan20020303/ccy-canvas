@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"ccy-canvas/backend/internal/platform/assetstore"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 	"ccy-canvas/backend/internal/shared/safehttp"
 
 	"github.com/google/uuid"
@@ -59,10 +60,13 @@ func StageRemoteAsset(ctx context.Context, remoteURL string) (StagedAsset, error
 }
 
 func StageRemoteAssetWithProviderAuth(ctx context.Context, remoteURL, providerBaseURL, apiKey string) (StagedAsset, error) {
-	return stageRemoteAsset(ctx, remoteURL, remoteAssetAuth{
+	started := time.Now()
+	asset, err := stageRemoteAsset(ctx, remoteURL, remoteAssetAuth{
 		providerBaseURL: providerBaseURL,
 		bearerToken:     apiKey,
 	})
+	stagetiming.Observe("asset_stage", time.Since(started), err)
+	return asset, err
 }
 
 func stageRemoteAsset(ctx context.Context, remoteURL string, auth remoteAssetAuth) (StagedAsset, error) {
@@ -126,7 +130,7 @@ func stageRemoteAsset(ctx context.Context, remoteURL string, auth remoteAssetAut
 			lastErr = fmt.Errorf("upstream host %s returned HTTP %d while staging asset (auth=%t)", safeURLHost(trimmed), r.StatusCode, attachedBearer)
 			continue // server-side blip — retry
 		}
-		if r.StatusCode < 200 || r.StatusCode >= 300 {
+		if r.StatusCode != http.StatusOK {
 			r.Body.Close()
 			cancel()
 			return StagedAsset{StagingURL: remoteURL}, fmt.Errorf("upstream host %s returned HTTP %d while staging asset (auth=%t)", safeURLHost(trimmed), r.StatusCode, attachedBearer)
@@ -138,7 +142,7 @@ func stageRemoteAsset(ctx context.Context, remoteURL string, auth remoteAssetAut
 		if contentType == "" {
 			contentType = mime.TypeByExtension(ext)
 		}
-		staged, readErr := writeStagedAsset(r.Body, ext, contentType)
+		staged, readErr := writeSizedAsset(r.Body, ext, contentType, r.ContentLength, maxGeneratedAssetBytes)
 		r.Body.Close()
 		cancel()
 		if readErr == nil {
@@ -234,20 +238,24 @@ func isDefaultURLPort(scheme, port string) bool {
 }
 
 func PromoteStagedAssetToStore(ctx context.Context, staged StagedAsset) (string, error) {
+	url, err := uploadStagedAsset(ctx, staged)
+	if err == nil && staged.LocalPath != "" && url != staged.StagingURL {
+		_ = os.Remove(staged.LocalPath)
+	}
+	return url, err
+}
+
+func uploadStagedAsset(ctx context.Context, staged StagedAsset) (string, error) {
 	if strings.TrimSpace(staged.LocalPath) == "" {
 		return staged.StagingURL, nil
 	}
 	if strings.TrimSpace(staged.COSKey) == "" {
 		return "", fmt.Errorf("missing object key for staged asset")
 	}
-	storedURL, err := assetstore.UploadFile(ctx, staged.COSKey, staged.LocalPath, staged.ContentType)
-	if err != nil {
-		return "", err
-	}
-	if storedURL != staged.StagingURL {
-		_ = os.Remove(staged.LocalPath)
-	}
-	return storedURL, nil
+	started := time.Now()
+	url, err := assetstore.UploadFile(ctx, staged.COSKey, staged.LocalPath, staged.ContentType)
+	stagetiming.Observe("asset_upload", time.Since(started), err)
+	return url, err
 }
 
 func persistDataURI(uri string) (string, error) {
@@ -308,7 +316,16 @@ func stageDataURI(uri string) (StagedAsset, error) {
 	return writeStagedAsset(bytes.NewReader(payloadBytes), extensionFor("", mimeType), mimeType)
 }
 
+const maxGeneratedAssetBytes = 200 << 20
+
 func writeStagedAsset(body io.Reader, ext, contentType string) (StagedAsset, error) {
+	return writeSizedAsset(body, ext, contentType, -1, maxGeneratedAssetBytes)
+}
+
+func writeSizedAsset(body io.Reader, ext, contentType string, expected, maxBytes int64) (StagedAsset, error) {
+	if expected > maxBytes {
+		return StagedAsset{}, fmt.Errorf("asset exceeds %d byte limit", maxBytes)
+	}
 	dateDir := time.Now().Format("2006-01")
 	filename := uuid.New().String() + ext
 	rel := filepath.ToSlash(filepath.Join("staging", "generated", dateDir, filename))
@@ -320,8 +337,15 @@ func writeStagedAsset(body io.Reader, ext, contentType string) (StagedAsset, err
 	if err != nil {
 		return StagedAsset{}, err
 	}
-	const maxBytes = 200 * 1024 * 1024
-	written, copyErr := io.Copy(dst, io.LimitReader(body, maxBytes))
+	written, copyErr := io.Copy(dst, io.LimitReader(body, maxBytes+1))
+	if copyErr == nil {
+		switch {
+		case written > maxBytes:
+			copyErr = fmt.Errorf("asset exceeds %d byte limit", maxBytes)
+		case expected >= 0 && written != expected:
+			copyErr = io.ErrUnexpectedEOF
+		}
+	}
 	closeErr := dst.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(localPath)

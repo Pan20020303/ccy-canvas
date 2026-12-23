@@ -1,4 +1,5 @@
 import { extractOriginalMediaUrl, toRenderableMediaUrl } from './reference-media';
+import { startStage } from './stage-timing';
 import { fetchMediaBlob } from './media-transfer';
 import { resolveApiUrl } from './api/client';
 
@@ -29,6 +30,7 @@ export async function downloadMediaFile(
   // an unnecessary bandwidth cap and a second wait before the save begins.
   const original = extractOriginalMediaUrl(src);
   if (/^https?:\/\//i.test(original)) {
+    const handoff = startStage('download_link');
     try {
       const params = new URLSearchParams({ url: original, filename });
       const response = await fetch(resolveApiUrl(`/api/app/download-link?${params}`), {
@@ -42,42 +44,36 @@ export async function downloadMediaFile(
           const link = document.createElement('a');
           link.href = direct; link.download = filename; link.rel = 'noreferrer';
           document.body.appendChild(link); link.click(); link.remove();
+          handoff();
           return;
         }
       } else { await response.body?.cancel(); }
     } catch (error) {
-      if (error instanceof MediaSourceError) throw error;
+      if (error instanceof MediaSourceError) { handoff('failed'); throw error; }
       // Unsupported stores and transient signing/probe failures retain the proxy.
     }
+    handoff('fallback');
   }
 
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
+  let attempt = 1;
+  const blob = await fetchMediaBlob(url, (loaded, total) => onProgress?.({ loaded, total, attempt }), {
+    onAttempt(next) {
+      attempt = next;
       onProgress?.({ loaded: 0, total: null, attempt });
-      const blob = await fetchMediaBlob(url, (loaded, total) => onProgress?.({ loaded, total, attempt }));
-      const mime = blob.type;
-      const objectUrl = URL.createObjectURL(blob);
-      try {
-        const link = document.createElement('a');
-        link.href = objectUrl;
-        const extension = mediaExtensions[mime];
-        link.download = extension ? `${filename.replace(/\.[^.]+$/, '')}.${extension}` : filename;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-      } finally {
-        // Large video saves may not start immediately after the click returns.
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
-      }
-      return;
-    } catch (error) {
-      lastError = error;
-      const message = error instanceof Error ? error.message : '';
-      const permanent = /权限|登录|不存在|不是媒体文件|HTTP 4(?!08|29)/.test(message);
-      if (permanent || attempt === 3) break;
-      await new Promise(resolve => setTimeout(resolve, attempt * 500));
-    }
+    },
+  });
+  const mime = blob.type;
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    const extension = mediaExtensions[mime];
+    link.download = extension ? `${filename.replace(/\.[^.]+$/, '')}.${extension}` : filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    // Large video saves may not start immediately after the click returns.
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
   }
-  throw lastError instanceof Error ? lastError : new Error('下载失败，请稍后重试');
 }

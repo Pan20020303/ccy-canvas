@@ -59,6 +59,8 @@ type GenerationPayload struct {
 }
 
 type AssetPersistPayload struct {
+	ProjectID   string `json:"project_id,omitempty"`
+	Retry       bool   `json:"retry,omitempty"`
 	LogID       string `json:"log_id"`
 	UserID      string `json:"user_id"`
 	NodeID      string `json:"node_id"`
@@ -271,7 +273,9 @@ func (q *Queue) EnqueueAssetPersist(ctx context.Context, p AssetPersistPayload) 
 	if !q.Enabled() {
 		return "", fmt.Errorf("tasks queue not configured (REDIS_ADDR empty)")
 	}
-	p.EnqueuedAt = time.Now().Unix()
+	if p.EnqueuedAt == 0 {
+		p.EnqueuedAt = time.Now().Unix()
+	}
 	body, err := json.Marshal(p)
 	if err != nil {
 		return "", fmt.Errorf("marshal asset persist payload: %w", err)
@@ -286,6 +290,15 @@ func (q *Queue) EnqueueAssetPersist(ctx context.Context, p AssetPersistPayload) 
 	info, err := q.client.EnqueueContext(ctx, task)
 	if err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, asynq.ErrDuplicateTask) {
+			// A completed retry budget can leave an archived task holding
+			// the ID. Revive only that transfer, never a generation job.
+			if p.Retry {
+				if inspector, ok := q.inspector.(assetInspector); ok {
+					if err := resumeArchivedTransfer(inspector, "asset:"+p.LogID); err != nil {
+						return "", err
+					}
+				}
+			}
 			return "asset:" + p.LogID, nil
 		}
 		return "", err

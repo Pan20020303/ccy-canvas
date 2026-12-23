@@ -41,6 +41,37 @@ describe('媒体存储设置', () => {
   it('保存进行中禁用重复提交及关闭', async () => { let resolve!: (v: unknown) => void; api.save.mockImplementationOnce(() => new Promise((r) => { resolve = r; })); await render(<AdminStoragePage />); await click('本地磁盘'); await click('检查并保存'); await click('确认保存并生效'); expect(button('正在保存…').disabled).toBe(true); expect(button('关闭对话框').disabled).toBe(true); expect(api.save).toHaveBeenCalledTimes(1); await act(async () => resolve({ ...settings, backend: 'local', revision: 6 })); });
 });
 describe('真实资源状态展示', () => {
+  it('分开展示服务器与浏览器耗时，只有成功样本参与分位数', async () => {
+    api.resources.mockResolvedValueOnce({
+      ...resources,
+      stage_timings: {
+        window_minutes: 30,
+        max_samples: 512,
+        server: [
+          { stage: 'queue_wait', ok: 25, failed: 1, cancelled: 2, fallback: 3, p50_ms: 0, p95_ms: 1250 },
+          { stage: 'model_generation', ok: 10, failed: 0, cancelled: 0, fallback: 0, p50_ms: 23000, p95_ms: 123000 },
+        ],
+        browser: [
+          { stage: 'video_first_frame', ok: 0, failed: 4, cancelled: 5, fallback: 6, p50_ms: null, p95_ms: null },
+        ],
+      },
+    });
+    await render(<AdminResourcesPage />);
+    const [server, browser] = [...document.querySelectorAll('table')];
+    expect(server.caption?.textContent).toBe('服务器处理');
+    expect(browser.caption?.textContent).toBe('浏览器上报');
+    expect(document.body.textContent).toContain('最近 30 分钟');
+    expect(document.body.textContent).toContain('最多 512 条');
+    const rows = (table: HTMLTableElement) => [...table.tBodies[0].rows].map((row) => [...row.cells].map((cell) => cell.textContent));
+    expect(rows(server)).toEqual([
+      ['队列等待', '0 ms', '1.25 秒', '25', '1', '2', '3'],
+      ['模型生成', '23 秒', '2 分 3 秒', '10', '0', '0', '0'],
+    ]);
+    expect(rows(browser)).toEqual([['视频首帧', '—', '—', '0', '4', '5', '6']]);
+    await click('刷新统计');
+    expect(document.body.textContent).not.toContain('分阶段耗时');
+    expect(document.body.textContent).toContain('test-server');
+  });
   it('显示服务端数值，不可用磁盘不冒充零占用', async () => { await render(<AdminResourcesPage />); expect(document.body.textContent).toContain('12.3%'); const disk = document.querySelector('[aria-label="媒体目录所在磁盘"]'); expect(disk?.hasAttribute('aria-valuenow')).toBe(false); expect(disk?.getAttribute('aria-valuetext')).toBe('不可用'); expect(document.body.textContent).toContain('test-server'); });
   it('刷新失败保留旧数据并明确标记过期', async () => { await render(<AdminResourcesPage />); api.resources.mockRejectedValueOnce(new Error('网络错误')); await click('刷新统计'); expect(document.querySelector('[role=alert]')?.textContent).toContain('不代表当前状态'); expect(document.body.textContent).toContain('（已过期）'); expect(document.body.textContent).toContain('12.3%'); });
   it('字节转换正确', () => { expect(formatBytes(0)).toBe('0 B'); expect(formatBytes(1024)).toBe('1.0 KiB'); expect(formatBytes(1073741824)).toBe('1.0 GiB'); });

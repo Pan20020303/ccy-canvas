@@ -44,6 +44,44 @@ describe('versioned canvas persistence', () => {
     expect(store.getState().hasUnsavedCanvasChanges()).toBe(true);
   });
 
+  it('applies native React Flow batches without dropping multiple additions or recording selection as an edit', async () => {
+    const { NodeChangeset, EdgeChangeset } = await import('@xyflow/react');
+    const store = await editor();
+    store.getState().onNodesChange(new NodeChangeset(['n2', 'n3'].map(id => ({
+      type: 'add', id, item: { id, type: 'textNode', position: { x: 20, y: 10 }, data: {} },
+    }))));
+    expect(store.getState().nodes.map(node => node.id)).toEqual(['n1', 'n2', 'n3']);
+    store.getState().onEdgesChange(new EdgeChangeset([
+      { type: 'add', id: 'e1', item: { id: 'e1', source: 'n1', target: 'n2' } },
+    ]));
+    saveMock.mockResolvedValue({ version: 15 });
+    await store.getState().saveCanvasToBackend();
+    store.getState().onEdgesChange(new EdgeChangeset([{ type: 'select', id: 'e1', selected: true }]));
+    expect(store.getState().edges[0]?.selected).toBe(true);
+    expect(store.getState().hasUnsavedCanvasChanges()).toBe(false);
+    store.getState().onNodesChange(new NodeChangeset([{ type: 'remove', id: 'n2' }]));
+    expect(store.getState().edges).toHaveLength(0);
+    expect(store.getState().hasUnsavedCanvasChanges()).toBe(true);
+    store.getState().undoCanvas();
+    expect(store.getState().edges[0]?.id).toBe('e1');
+  });
+
+  it('allows visitors to select and measure nodes without making structural edits', async () => {
+    const store = await editor();
+    store.setState({ backendProjects: [{ id: 'project-a', my_role: 'visitor' } as import('./api/projects').BackendProject],
+      edges: [{ id: 'e1', source: 'n1', target: 'n2' }] });
+    const initial = store.getState();
+    initial.onEdgesChange([{ type: 'remove', id: 'e1' }]);
+    initial.onNodesChange([{ type: 'remove', id: 'n1' }]);
+    initial.updateNodeGenerationParams('n1', { model: 'other' });
+    expect(store.getState().edges).toBe(initial.edges);
+    expect(store.getState().nodes).toBe(initial.nodes);
+    initial.onNodesChange([{ type: 'select', id: 'n1', selected: true },
+      { type: 'dimensions', id: 'n1', dimensions: { width: 140, height: 200 } }]);
+    expect(store.getState().nodes[0]).toMatchObject({ selected: true, measured: { width: 140 } });
+    expect(store.getState().undoStack).toBe(initial.undoStack);
+  });
+
   it('checks dirty state during a drag without serializing the graph and saves the final coordinates', async () => {
     const store = await editor();
     const { setCanvasInteractionActive } = await import('./store');

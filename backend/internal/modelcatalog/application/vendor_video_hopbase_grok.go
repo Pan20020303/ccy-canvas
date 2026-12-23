@@ -28,7 +28,7 @@ func isHopBaseGrok15Provider(pc *domain.ProviderConfig, baseURL, model string) b
 	}
 }
 
-func (s *Service) generateVideoHopBaseGrok15(ctx context.Context, _ *domain.ProviderConfig, baseURL, apiKey string, req GenerateRequest) (*GenerateResult, error) {
+func (s *Service) generateVideoHopBaseGrok15(ctx context.Context, pc *domain.ProviderConfig, baseURL, apiKey string, req GenerateRequest) (*GenerateResult, error) {
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {
 		return nil, apperror.New(apperror.CodeInvalidInput, "Grok Imagine Video 1.5 需要提示词")
@@ -147,6 +147,9 @@ func (s *Service) generateVideoHopBaseGrok15(ctx context.Context, _ *domain.Prov
 	taskID := hopBaseTaskID(submit)
 	if taskID == "" {
 		return nil, apperror.ProviderResponseFailure(resp.StatusCode, respBody, "模型服务未返回任务编号，无法查询生成进度，请检查渠道接口")
+	}
+	if pc != nil {
+		s.rememberProviderTask(req.GenerationLogID, pc.ID, taskID)
 	}
 	return s.pollHopBaseVideoTask(ctx, baseURL, apiKey, taskID)
 }

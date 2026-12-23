@@ -2,6 +2,7 @@ import { Suspense, useEffect } from "react";
 import { RouterProvider } from "react-router";
 import { Toaster } from "sonner";
 
+import { useCanvasAutosave } from "./canvas-autosave";
 import { AuthProvider } from "./auth/AuthProvider";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { router } from "./routes";
@@ -22,6 +23,7 @@ const ThemeSync = () => {
 };
 
 export default function App() {
+  useCanvasAutosave();
   return (
     <AuthProvider>
       <ThemeSync />

@@ -36,6 +36,8 @@ import { useAuth } from '../auth/AuthProvider';
 import { MediaThumb } from './MediaThumb';
 import BorderGlow from './reactbits/BorderGlow';
 import { DestructiveConfirmDialog } from './ui/destructive-confirm-dialog';
+import { taskAccountSession } from '../task-events';
+import { openBackendCanvas } from './canvas-header/canvas-navigation';
 import { useStore } from '../store';
 import { toast } from 'sonner';
 
@@ -79,10 +81,9 @@ export function CanvasLibrary() {
   const activeProjectId = useStore((s) => s.activeProjectId);
   const activeBackendProjectId = useStore((s) => s.activeBackendProjectId);
   const switchProject = useStore((s) => s.switchProject);
-  const switchBackendProject = useStore((s) => s.switchBackendProject);
   const createProject = useStore((s) => s.createProject);
   const createBackendProject = useStore((s) => s.createBackendProject);
-  const loadBackendProjects = useStore((s) => s.loadBackendProjects);
+  const forgetDeletedProject = useStore((s) => s.forgetDeletedProject);
   const refreshBackendProjects = useStore((s) => s.refreshBackendProjects);
   const zh = language === 'zh';
   const light = theme === 'light';
@@ -114,7 +115,6 @@ export function CanvasLibrary() {
 
   useEffect(() => {
     void refreshFolders();
-    void refreshBackendProjects();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -182,7 +182,7 @@ export function CanvasLibrary() {
     setBusyId(projectId);
     try {
       if (hasBackend) {
-        if (projectId !== activeBackendProjectId) await switchBackendProject(projectId);
+        if (!await openBackendCanvas(projectId)) throw new Error('Canvas failed to open');
       } else if (projectId !== activeProjectId) {
         switchProject(projectId);
       }
@@ -271,15 +271,11 @@ export function CanvasLibrary() {
   const handleDelete = async (projectId: string) => {
     setBusyId(projectId);
     try {
+      const session = taskAccountSession();
       const result = await apiDeleteProject(projectId);
-      if (result.refunded_credits > 0) await refreshCredits();
-      if (projectId === activeBackendProjectId) {
-        // Deleted the active project — do a full reload so the canvas
-        // re-anchors onto the first remaining project.
-        await loadBackendProjects();
-      } else {
-        await refreshBackendProjects();
-      }
+      if (session !== taskAccountSession()) return;
+      forgetDeletedProject(projectId);
+      await Promise.all([refreshBackendProjects(), result.refunded_credits > 0 && refreshCredits()]);
     } finally {
       setBusyId(null);
     }

@@ -18,6 +18,7 @@ import (
 	identityinfra "ccy-canvas/backend/internal/identity/infrastructure"
 	identityhttp "ccy-canvas/backend/internal/identity/interfaces"
 	"ccy-canvas/backend/internal/modelcatalog/application"
+	modeldomain "ccy-canvas/backend/internal/modelcatalog/domain"
 	"ccy-canvas/backend/internal/modelcatalog/infrastructure"
 	modelhttp "ccy-canvas/backend/internal/modelcatalog/interfaces"
 	"ccy-canvas/backend/internal/platform/adminaudit"
@@ -201,6 +202,7 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	router.Get("/api/health", readinessHandler(pool.Ping))
+	router.Get("/api/health/queue", queueHealthHandler(redisCache.Enabled(), redisCache.Ping, queueDiagnostics(pool)))
 
 	// File upload + static file serving.
 	workspacehttp.RegisterUploadRoutes(router, sessionManager)
@@ -231,7 +233,7 @@ func main() {
 
 	// Workspace routes (projects + canvas).
 	workspaceRepo := workspaceinfra.NewRepository(queries)
-	workspaceHandler := workspacehttp.NewHandler(workspaceRepo, creditService)
+	workspaceHandler := workspacehttp.NewHandler(workspaceRepo, creditService).WithCanvasBus(canvasBus)
 	workspaceHandler.RegisterRoutes(api)
 	workspacehttp.NewFilmHandler(pool).RegisterRoutes(api)
 	// Prompt template library (shared templates + votes; admin audit view).
@@ -303,6 +305,29 @@ func main() {
 					log.Printf("[tasks] reaper tick failed: %v", err)
 				}
 				cancel()
+				billingCtx, stopBilling := context.WithTimeout(shutdownCtx, 15*time.Second)
+				report, billingErr := queries.ReconcileGenerationCredits(billingCtx)
+				if billingErr != nil {
+					log.Printf("[credits] reconciliation failed: %v", billingErr)
+				}
+				if report.Refunded > 0 {
+					log.Printf("[credits] recovered %d abandoned reservations", report.Refunded)
+				}
+				for _, job := range report.Review {
+					log.Printf("[credits] reservation %s requires review", job)
+					catalogService.CreateAdminAlert(billingCtx, modeldomain.AdminAlert{
+						ServiceType: "credits", ErrorCode: "generation_credit_review", Severity: "high", Source: "credits",
+						ErrorMessage: "生成积分结算状态不明，请核对预扣、退款流水和任务 " + job,
+					})
+				}
+				stopBilling()
+				if durableTaskQueue.Enabled() {
+					transferCtx, stop := context.WithTimeout(shutdownCtx, 20*time.Second)
+					if err := durableTaskQueue.RecoverAssetTransfers(transferCtx, queries); err != nil {
+						log.Printf("[tasks] asset transfer recovery failed: %v", err)
+					}
+					stop()
+				}
 			}
 		}
 	}()
@@ -370,10 +395,6 @@ func (a creditChargerAdapter) Reserve(ctx context.Context, userID, projectID str
 	return scope, nil
 }
 
-func (a creditChargerAdapter) Refund(ctx context.Context, userID, projectID, scope string, amount int32, reason string) error {
-	return a.svc.Refund(ctx, userID, projectID, scope, amount, reason)
-}
-
 // taskQueueAdapter bridges *tasks.Queue (concrete type, owns Redis
 // connection) to the modelhttp.TaskEnqueuer interface (narrow contract
 // the handler depends on). Defined here in main so the modelcatalog
@@ -403,6 +424,7 @@ func (a taskQueueAdapter) Enqueue(ctx context.Context, p modelhttp.TaskGeneratio
 
 func (a taskQueueAdapter) EnqueueAssetPersist(ctx context.Context, p application.AssetPersistPayload) (string, error) {
 	return a.q.EnqueueAssetPersist(ctx, tasks.AssetPersistPayload{
+		ProjectID:   p.ProjectID,
 		LogID:       p.LogID,
 		UserID:      p.UserID,
 		NodeID:      p.NodeID,

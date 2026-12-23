@@ -10,6 +10,8 @@ import {
   MiniMap,
   BackgroundVariant,
   Position,
+  PanOnScrollMode,
+  SelectionMode,
   ReactFlowProvider,
   getBezierPath,
   useReactFlow,
@@ -18,9 +20,9 @@ import {
   type ConnectionLineComponentProps,
   type Edge,
   type Node,
-  type NodeChange,
+  type NodeChangeset,
 } from '@xyflow/react';
-import '@xyflow/react/dist/style.css';
+import '@xyflow/react/style.css';
 import {
   Bot as BotIcon,
   ClipboardPaste,
@@ -65,6 +67,7 @@ import {
 } from 'lucide-react';
 
 import clsx from 'clsx';
+import { CanvasLoader } from "./CanvasLoader";
 import { useStore, useActiveProjectReadOnly, eventMatchesShortcut, getCanvasConnectionIssue, sanitizeCanvasEdges, setCanvasInteractionActive, type HistoryItem, type Group } from '../store';
 import { uploadFileWithProgress } from '../api/projects';
 import { buildBulkOutboundEdges, computeGroupBounds } from '../group-routing';
@@ -254,7 +257,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
   const snapToGrid = useStore((state) => state.snapToGrid);
   const preferences = useCanvasPreferences(state => state.values);
   const history = useStore((state) => state.history);
-  const saveCanvasToBackend = useStore((state) => state.saveCanvasToBackend);
   const activeBackendProjectId = useStore((state) => state.activeBackendProjectId);
   const readOnly = useActiveProjectReadOnly();
   const canvasHydrated = useStore((state) => state.canvasHydrated);
@@ -336,7 +338,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
   // 批量连线松手在空白处 → 弹「添加节点」菜单；这里记下所有拖出的源节点，
   // 建好节点后一次性连上（与单根拉线的 connectingFrom 互斥）。
   const bulkConnectFrom = useRef<string[] | null>(null);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportRef = useRef(viewport);
   // Stable ref to the latest nodes array so window-level keyboard handlers
   // (which can't depend on `nodes` without re-attaching every change) can
@@ -377,7 +378,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
   const [commentsOpen, setCommentsOpen] = useState(false);
   // 版本历史面板。
   const [versionsOpen, setVersionsOpen] = useState(false);
-  const reloadActiveCanvas = useStore((state) => state.reloadActiveCanvas);
   const { user } = useAuth();
   const backendProjects = useStore((state) => state.backendProjects);
   const activeProjectMeta = backendProjects.find((p) => p.id === activeBackendProjectId);
@@ -570,7 +570,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
       if (eventMatchesShortcut(event, 'fit_view', shortcuts)) {
         event.preventDefault();
         const selected = nodesRef.current.filter(n => n.selected);
-        void fitView({ ...(selected.length ? { nodes: selected } : {}), padding: .15, duration: nodesRef.current.length <= prefs.values.focusAnimationLimit ? 400 : 0 });
+        void fitView({ ...(selected.length ? { nodes: selected } : {}), padding: '15%', duration: nodesRef.current.length <= prefs.values.focusAnimationLimit ? 400 : 0 });
         return;
       }
 
@@ -598,7 +598,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
         const selectedEdges = state.edges.filter((e) => e.selected);
         if (selectedEdges.length > 0) {
           event.preventDefault();
-          state.pushUndoSnapshot();
           state.onEdgesChange(selectedEdges.map((e) => ({ type: 'remove' as const, id: e.id })));
         }
         return;
@@ -981,49 +980,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
     return curves;
   }, [bulkRouting, nodes, viewport]);
 
-  /** Mark canvas dirty whenever nodes/edges change; auto-save with 2s debounce. */
-  const dirtyRef = useRef(false);
-  useEffect(() => {
-    if (!activeBackendProjectId) return;
-    // Data-loss guard: never auto-save before the backend canvas has loaded.
-    // On refresh the store first rehydrates the heavy-media-stripped
-    // localStorage canvas; saving that back would overwrite the full backend
-    // snapshot. canvasHydrated flips true only once the real canvas is loaded.
-    if (!canvasHydrated) return;
-    dirtyRef.current = true;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      void saveCanvasToBackend().finally(() => { dirtyRef.current = false; });
-    }, 2000);
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    };
-  }, [nodes, edges, activeBackendProjectId, canvasHydrated, saveCanvasToBackend]);
-
-  /** Flush pending save synchronously on tab close / hard refresh, so users
-   *  don't lose the last 0-2 seconds of work that the debounce hasn't yet
-   *  written. visibilitychange + pagehide are more reliable than beforeunload
-   *  on mobile and Chrome's bfcache. */
-  useEffect(() => {
-    if (!activeBackendProjectId) return;
-    const flush = () => {
-      if (!dirtyRef.current) return;
-      if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
-      // Fire-and-forget; keepalive=true lets the browser keep the request
-      // in flight even after navigation/tab-close starts.
-      void saveCanvasToBackend({ keepalive: true }).catch(() => {});
-      dirtyRef.current = false;
-    };
-    const onPageHide = () => flush();
-    const onVisibility = () => { if (document.visibilityState === 'hidden') flush(); };
-    window.addEventListener('pagehide', onPageHide);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.removeEventListener('pagehide', onPageHide);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [activeBackendProjectId, saveCanvasToBackend]);
-
   /** Warn before leaving ONLY when the last save actually failed or we're
    *  offline — so the keepalive flush above stays the silent happy path, and
    *  the prompt fires exactly when work is at real risk of being lost. */
@@ -1047,8 +1003,13 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
     }
   }, [snapToGrid, preferences.alignmentGuides]);
 
-  const handleNodesChange = useCallback((changes: NodeChange[]) => {
-    const result = snapCanvasChanges(changes, nodes, {
+  const handleNodesChange = useCallback((changes: NodeChangeset<Node>) => {
+    if (!snapToGrid) {
+      onNodesChange(changes);
+      return;
+    }
+    const input = changes.toArray();
+    const result = snapCanvasChanges(input, nodes, {
       enabled: snapToGrid,
       showGuides: preferences.alignmentGuides,
       strength: preferences.snapStrength,
@@ -1056,7 +1017,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
       zoom: viewportRef.current?.zoom || 1,
     });
     setGuides(previous => previous.length === 0 && result.guides.length === 0 ? previous : result.guides);
-    onNodesChange(result.changes);
+    onNodesChange(result.changes === input ? changes : result.changes);
   }, [nodes, onNodesChange, snapToGrid, preferences.alignmentGuides, preferences.snapStrength, preferences.gridGap]);
 
   const openContextMenu = useCallback((event: { clientX: number; clientY: number }, mode: ContextMenuMode, fromConnection: boolean) => {
@@ -1193,7 +1154,8 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
     const duration = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0 : nodes.length <= preferences.focusAnimationLimit ? 440 : 0;
     if (Math.abs(firstPan.x) > 2 || Math.abs(firstPan.y) > 2) {
-      await setViewport({ ...current, x: current.x + firstPan.x, y: current.y + firstPan.y }, { duration });
+      const completed = await setViewport({ ...current, x: current.x + firstPan.x, y: current.y + firstPan.y }, { duration });
+      if (!completed) return; // Do not pull the viewport back after the user interrupts the pan.
     }
     // React Flow virtualizes off-screen nodes. Once the first pan brings the
     // node into view, measure the real card and counter-scaled prompt panel.
@@ -1866,7 +1828,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
         connectionLineComponent={FreeConnectionLine}
         defaultEdgeOptions={defaultEdgeOptions}
         {...viewportMemory}
-        fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
+        fitViewOptions={{ padding: '15%', maxZoom: 1 }}
         /* 性能:只渲染视口内的节点/边。节点多时(每个媒体节点都挂着真实
            img/video)不再全量渲染,屏幕外的不挂媒体;配合会话级尺寸缓存,
            节点重新进入视口时尺寸已知、图片已缓存,不跳不闪。 */
@@ -1876,7 +1838,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
         maxZoom={CANVAS_MAX_ZOOM}
         selectionOnDrag
         panOnDrag={[1, 2]}
-        selectionMode={"partial" as never}
+        selectionMode={SelectionMode.Partial}
         multiSelectionKeyCode={["Meta", "Shift", "Control"]}
         deleteKeyCode={null}
         /* 点击必须移动 ≥4px 才算拖拽:避免「点选节点」时的手抖被判成微拖拽,
@@ -1895,7 +1857,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
         zoomOnScroll={preferences.wheelAction === 'zoom'}
         panOnScroll={preferences.wheelAction === 'pan'}
         panOnScrollSpeed={preferences.panSensitivity / 3}
-        panOnScrollMode={"free" as never}
+        panOnScrollMode={PanOnScrollMode.Free}
         zoomOnPinch={true}
       >
         {preferences.showGrid && <Background variant={BackgroundVariant.Dots} gap={preferences.gridGap} size={preferences.gridDotSize} color="var(--canvas-grid, #333)" />}
@@ -2239,7 +2201,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
                   shortcut="⌘⌫"
                   onClick={() => {
                     if (contextMenu.nodeId) {
-                      handleNodesChange([{ type: 'remove', id: contextMenu.nodeId }] as never);
+                      useStore.getState().deleteNodes([contextMenu.nodeId]);
                     }
                     setContextMenu(null);
                   }}
@@ -2425,7 +2387,7 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
             tidyCanvas();
             // Fit after the layout commits so the freshly-arranged graph
             // is framed nicely.
-            setTimeout(() => void fitView({ padding: 0.15, duration: nodes.length <= preferences.focusAnimationLimit ? 400 : 0 }), 60);
+            setTimeout(() => void fitView({ padding: '15%', duration: nodes.length <= preferences.focusAnimationLimit ? 400 : 0 }), 60);
           }}
         >
           <LayoutGrid className="h-3.5 w-3.5" />
@@ -2495,8 +2457,8 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
           projectId={activeBackendProjectId}
           language={language}
           onClose={() => setVersionsOpen(false)}
-          onFlushCanvas={async () => { await saveCanvasToBackend(); }}
-          onReloadCanvas={async () => { await reloadActiveCanvas(); }}
+          key={activeBackendProjectId}
+          readOnly={readOnly}
         />
       ) : null}
 
@@ -3111,6 +3073,7 @@ export const Canvas = () => {
   return (
     <ReactFlowProvider key={viewportKey ?? 'unbound-canvas'}>
       <InnerCanvas viewportKey={viewportKey} />
+      <CanvasLoader />
     </ReactFlowProvider>
   );
 };

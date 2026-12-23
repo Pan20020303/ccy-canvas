@@ -5,6 +5,30 @@ import {toRenderableMediaUrl} from '../../reference-media';
 import {appendEditorAsset,alignEditorAudio,activeEditorLayers,editorTrackCount,visualTransform,clipDuration,copyEditorClip,detachEditorAudio,normalizeEditorTimeline,patchEditorClip,projectDuration,snapEditorPosition,splitEditorClip,timelineClips,validateEditorProject,type EditorAsset,type EditorAudio,type VideoEditProject} from '../../video-editor-project';
 import './video-editor.css';
 
+// Capture is optional. A delayed pointerdown can reach React after the OS
+// has ended the pointer. Fall back to window listeners in that case.
+function trackPointer(target: Element | null, id: number, onMove: (e: PointerEvent) => void, onEnd: () => void, onCancel: () => void) {
+ try { target?.setPointerCapture?.(id); } catch (error) {
+  if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+ }
+ const move = (e: PointerEvent) => { if (e.pointerId === id) onMove(e); };
+ const end = (e: PointerEvent) => {
+  if (e.pointerId !== id) return;
+  cleanup();
+  if (e.type === 'pointerup') onEnd(); else onCancel();
+ };
+ function cleanup() {
+  window.removeEventListener('pointermove', move);
+  window.removeEventListener('pointerup', end);
+  window.removeEventListener('pointercancel', end);
+  if (target?.hasPointerCapture?.(id)) target.releasePointerCapture(id);
+ }
+ window.addEventListener('pointermove', move);
+ window.addEventListener('pointerup', end);
+ window.addEventListener('pointercancel', end);
+ return cleanup;
+}
+
 type Props={
  initialProject:VideoEditProject; canvasAssets?:EditorAsset[];
  onChange:(p:VideoEditProject)=>void; onClose:()=>void; onExport:(p:VideoEditProject)=>void;
@@ -150,8 +174,8 @@ export default function VideoEditorWorkbench({initialProject,canvasAssets=[],onC
   finally{setImporting(false);if(fileRef.current)fileRef.current.value='';}
  };
  const beginTrim=(event:React.PointerEvent,id:string,side:'start'|'end'|'move')=>{
-  if(event.button!==0)return;
-  event.stopPropagation();event.preventDefault();rootRef.current?.setPointerCapture?.(event.pointerId);
+  if(event.button!==0 || event.isPrimary===false)return;
+  event.stopPropagation();event.preventDefault();
   const base=projectRef.current,clip=base.clips.find(c=>c.id===id)||base.audio.find(c=>c.id===id);
   if(!clip)return;
   const isVisual=base.clips.some(c=>c.id===id);
@@ -180,11 +204,12 @@ export default function VideoEditorWorkbench({initialProject,canvasAssets=[],onC
    try{last=patchEditorClip(base,id,patch);setProject(last);setMessage('');}
    catch(e){setSnapGuide(null);setMessage(e instanceof Error?e.message:String(e));}
   };
-  const up=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);window.removeEventListener('pointercancel',cancel);
-   projectRef.current=base;commit(last);setSnapGuide(null);};
-  const cancel=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);window.removeEventListener('pointercancel',cancel);setProject(base);projectRef.current=base;setSnapGuide(null);};
-  dragCleanup.current=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);window.removeEventListener('pointercancel',cancel);};
-  window.addEventListener('pointermove',move);window.addEventListener('pointerup',up,{once:true});window.addEventListener('pointercancel',cancel,{once:true});
+  dragCleanup.current();
+  dragCleanup.current=trackPointer(rootRef.current,event.pointerId,move,()=>{
+   projectRef.current=base;commit(last);setSnapGuide(null);
+  },()=>{
+   setProject(base);projectRef.current=base;setSnapGuide(null);
+  });
  };
  const drop=(event:React.DragEvent)=>{
   event.preventDefault();event.stopPropagation();
@@ -323,11 +348,10 @@ export default function VideoEditorWorkbench({initialProject,canvasAssets=[],onC
      {snapGuide!==null&&<div className="ve-snap-guide" style={{left:snapGuide*px}}><span>对齐 {time(snapGuide)}</span></div>}
      <div className="ve-playhead" style={{left:position*px}}><div role="slider" aria-label="播放头" aria-valuemin={0} aria-valuemax={total} aria-valuenow={position} tabIndex={0}
       onKeyDown={e=>{if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();seek(position+(e.key==='ArrowRight'?1:-1)/project.fps);}}} onPointerDown={e=>{
-      e.preventDefault();const x=e.clientX,base=position;e.currentTarget.setPointerCapture(e.pointerId);
-      const move=(ev:PointerEvent)=>seek(base+(ev.clientX-x)/px);
-      const up=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);};
-      dragCleanup.current=up;
-      window.addEventListener('pointermove',move);window.addEventListener('pointerup',up,{once:true});
+      if(e.button!==0 || e.isPrimary===false)return;
+      e.preventDefault();const x=e.clientX,base=position;
+      dragCleanup.current();
+      dragCleanup.current=trackPointer(e.currentTarget,e.pointerId,ev=>seek(base+(ev.clientX-x)/px),()=>{},()=>seek(base));
      }}/></div>
     </div></div>
    </div>

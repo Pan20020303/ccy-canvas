@@ -81,13 +81,13 @@ async function loadAdapter(code) {
 
 async function transpileTypeScript(code) {
   try {
-    const ts = await import("typescript");
+    // The native frontend compiler no longer exposes transpileModule.
+    const ts = await import("typescript-runtime");
     return ts.transpileModule(code, {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
         target: ts.ScriptTarget.ES2022,
         esModuleInterop: true,
-        importsNotUsedAsValues: ts.ImportsNotUsedAsValues.Remove,
       },
       reportDiagnostics: false,
     }).outputText;

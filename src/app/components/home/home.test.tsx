@@ -12,7 +12,7 @@ const projects = [
   { id: 'p1', name: '星际远航', is_collaborative: false, updated_at: '2026-09-14', created_at: '2026-09-14' },
   { id: 'p2', name: '云上之境', is_collaborative: true, updated_at: '2026-09-12', created_at: '2026-09-12' },
 ];
-const state = { language: 'zh', theme: 'dark', backendProjects: projects, refreshBackendProjects: mocks.refreshProjects, setProfileOpen: mocks.setProfileOpen, toggleLanguage: mocks.toggleLanguage, toggleTheme: mocks.toggleTheme, createBackendProject: mocks.create, addNode: mocks.addNode, saveCanvasToBackend: mocks.save, switchBackendProject: mocks.switchProject, canvasHydrated: true, canvasSaveStatus: 'saved', activeBackendProjectId: 'p1' };
+const state = { language: 'zh', theme: 'dark', backendProjects: projects, refreshBackendProjects: mocks.refreshProjects, setProfileOpen: mocks.setProfileOpen, toggleLanguage: mocks.toggleLanguage, toggleTheme: mocks.toggleTheme, createBackendProject: mocks.create, addNode: mocks.addNode, saveCanvasToBackend: mocks.save, switchBackendProject: mocks.switchProject, canvasHydrated: true, backendSyncing: false, canvasSaveStatus: 'saved', activeBackendProjectId: 'p1' };
 vi.mock('../../store', () => ({ useStore: Object.assign((select: (s: typeof state) => unknown) => select(state), { getState: () => state }) }));
 vi.mock('../../auth/AuthProvider', () => ({ useAuth: () => ({ user: { id: 'user-123', email: 'creator@example.test', name: '测试创作者', role: 'admin' }, creditSummary: { current_balance: 321, daily_quota: 500, consumed_today: 179 }, logout: mocks.logout, refreshCredits: mocks.refresh }) }));
 vi.mock('../../api/projects', () => ({ listTemplates: mocks.listTemplates, useTemplate: mocks.useTemplate }));
@@ -38,7 +38,8 @@ describe('home and account contracts', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
     vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     mocks.listTemplates.mockResolvedValue([]); mocks.ledger.mockResolvedValue([]); mocks.announcements.mockResolvedValue([]);
-    mocks.create.mockResolvedValue({ id: 'new-project' }); mocks.save.mockResolvedValue(undefined); mocks.refreshProjects.mockResolvedValue(undefined); mocks.switchProject.mockResolvedValue(undefined);
+    mocks.create.mockResolvedValue({ id: 'new-project' }); mocks.save.mockResolvedValue(undefined); mocks.refreshProjects.mockResolvedValue(undefined); state.activeBackendProjectId = 'p1'; state.backendSyncing = false;
+    mocks.switchProject.mockImplementation(async (id: string) => { state.activeBackendProjectId = id; return true; });
     mocks.useTemplate.mockResolvedValue({ id: 'template-copy' }); mocks.logout.mockResolvedValue(undefined);
     host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   });
@@ -54,6 +55,17 @@ describe('home and account contracts', () => {
     await renderHome(); expect(host.querySelectorAll('.home-recent-card')).toHaveLength(2);
     await click('协作'); expect(host.querySelectorAll('.home-recent-card')).toHaveLength(1); expect(host.querySelector('.home-recent-card')?.textContent).toContain('云上之境');
     await fill('搜索最近画布', '不存在'); expect(host.querySelectorAll('.home-recent-card')).toHaveLength(0); expect(host.textContent).toContain('没有匹配的画布');
+  });
+  it.each(['busy', 'failure', 'mismatch'])('stays on home when the requested canvas cannot be opened: %s', async reason => {
+    await renderHome();
+    state.backendSyncing = reason === 'busy';
+    if (!state.backendSyncing) mocks.switchProject.mockResolvedValueOnce(reason === 'mismatch');
+    await click('打开画布：云上之境');
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(state.activeBackendProjectId).toBe('p1');
+    state.backendSyncing = false;
+    await click('打开画布：云上之境');
+    expect(mocks.navigate).toHaveBeenCalledWith('/app');
   });
   it('opens the canvas view without losing the shared navigation', async () => {
     await renderHome(); await click('无限画布'); expect(host.querySelector('[data-testid="canvas-library"]')).toBeTruthy(); expect(host.querySelector('#home-sidebar')).toBeTruthy();

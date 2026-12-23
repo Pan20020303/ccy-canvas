@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { apiClient, ApiClientError } from "../api/client";
 import { listAppProviderConfigs } from "../api/providerConfigs";
@@ -64,56 +64,66 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const setBackendModels = useStore((s) => s.setBackendModels);
-  const loadBackendProjects = useStore((s) => s.loadBackendProjects);
+  const refreshBackendProjects = useStore((s) => s.refreshBackendProjects);
+  const owner = useRef("");
+  const identity = useRef(0);
+  const latestCreditRequest = useRef(0);
 
   const loadBackendModels = useCallback(async () => {
+    const current = identity.current;
     try {
       const configs = await listAppProviderConfigs();
-      setBackendModels(configs);
+      if (identity.current === current) setBackendModels(configs);
     } catch { /* not authenticated or unavailable */ }
   }, [setBackendModels]);
 
-  // After successful auth, load backend data (models + projects/canvas).
-  const loadBackendData = useCallback(async () => {
-    await loadBackendModels();
-    await loadBackendProjects();
-  }, [loadBackendModels, loadBackendProjects]);
+  const bindAccount = useCallback(async (data: AuthPayload | null, request: number) => {
+    if (request !== identity.current) return null;
+    const id = data?.user.id ?? "";
+    owner.current = id;
+    await bindStorageToUser(id);
+    if (request !== identity.current) return null;
+    setUser(data?.user ?? null);
+    setCreditSummary(data?.credit_summary ?? null);
+    setLoading(false);
+    // Warm only metadata. The route or explicit open action chooses a canvas.
+    if (id) void Promise.allSettled([loadBackendModels(), refreshBackendProjects()]);
+    return data?.user ?? null;
+  }, [loadBackendModels, refreshBackendProjects]);
 
   const refresh = useCallback(async () => {
+    const request = ++identity.current;
     try {
       const data = await apiClient.get<AuthPayload>("/api/auth/me");
-      await bindStorageToUser(data.user.id);
-      setUser(data.user);
-      setCreditSummary(data.credit_summary ?? null);
-      void loadBackendData();
-      return data.user;
+      return await bindAccount(data, request);
     } catch {
-      setUser(null);
-      setCreditSummary(null);
-      return null;
-    } finally {
-      setLoading(false);
+      return bindAccount(null, request);
     }
-  }, [loadBackendData]);
+  }, [bindAccount]);
 
-  // Credits-only sync for polling paths: never touches models/projects/canvas.
   const refreshCredits = useCallback(async () => {
+    const request = identity.current;
+    const creditRequest = ++latestCreditRequest.current;
+    const valid = () => request === identity.current && creditRequest === latestCreditRequest.current;
     try {
       const data = await apiClient.get<AuthPayload>("/api/auth/me");
+      if (!valid()) return;
+      if (data.user.id !== owner.current) {
+        await bindAccount(data, ++identity.current);
+        return;
+      }
       setUser(data.user);
       setCreditSummary(data.credit_summary ?? null);
     } catch (error) {
-      // A revoked session must leave the app; transient network failures keep
-      // the last known balance and retry on the next tick.
-      if (error instanceof ApiClientError && error.status === 401) {
-        setUser(null);
-        setCreditSummary(null);
+      if (valid() && error instanceof ApiClientError && error.status === 401) {
+        await bindAccount(null, ++identity.current);
       }
     }
-  }, []);
+  }, [bindAccount]);
 
   useEffect(() => {
     void refresh();
+    return () => { identity.current++; };
   }, [refresh]);
 
   const activeUserId = user?.id;
@@ -126,7 +136,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       void loadBackendModels();
     };
 
-    syncVisibleState();
     window.addEventListener("focus", syncVisibleState);
     window.addEventListener("pageshow", syncVisibleState);
     document.addEventListener("visibilitychange", syncVisibleState);
@@ -159,41 +168,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       creditSummary,
       loading,
       async login(input) {
+        const request = ++identity.current;
         const data = await apiClient.post<AuthPayload>("/api/auth/login", input);
-        await bindStorageToUser(data.user.id);
-        setUser(data.user);
-        setCreditSummary(data.credit_summary ?? null);
-        void loadBackendData();
-        return data.user;
+        const authenticated = await bindAccount(data, request);
+        if (!authenticated) throw new Error("登录状态已变更，请重试。");
+        return authenticated;
       },
       async registerByInvite(input) {
+        const request = ++identity.current;
         const data = await apiClient.post<AuthPayload>("/api/auth/register", {
           email: input.email,
           password: input.password,
           name: input.name,
           invitation_code: input.invitationCode?.trim() ?? "",
         });
-        await bindStorageToUser(data.user.id);
-        setUser(data.user);
-        setCreditSummary(data.credit_summary ?? null);
-        void loadBackendData();
-        return data.user;
+        const authenticated = await bindAccount(data, request);
+        if (!authenticated) throw new Error("登录状态已变更，请重试。");
+        return authenticated;
       },
       async logout() {
+        const request = ++identity.current;
         await apiClient.post("/api/auth/logout");
-        await bindStorageToUser('');
-        setUser(null);
-        setCreditSummary(null);
+        if (request === identity.current) await bindAccount(null, ++identity.current);
       },
       refresh,
       async updateProfile(input) {
+        const request = identity.current;
         const data = await apiClient.patch<{ user: AuthUser }>("/api/auth/profile", input);
+        if (request !== identity.current || data.user.id !== owner.current) throw new Error("登录状态已变更，请重试。");
         setUser(data.user);
         return data.user;
       },
       refreshCredits,
     }),
-    [creditSummary, loadBackendData, loading, refresh, refreshCredits, user],
+    [creditSummary, bindAccount, loading, refresh, refreshCredits, user],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

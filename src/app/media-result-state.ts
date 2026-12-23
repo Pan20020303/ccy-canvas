@@ -43,6 +43,7 @@ export function mediaVersionSnapshot(data: Record<string, unknown>, id: string, 
     model: typeof data.model === 'string' ? data.model : undefined,
     timestamp: typeof data.activeVersionTimestamp === 'number' ? data.activeVersionTimestamp : now,
     ...(Array.isArray(data.imageResults) ? { imageResults: [...data.imageResults] as string[] } : {}),
+    ...(Array.isArray(data.imageResultIndices) ? { imageResultIndices: [...data.imageResultIndices] as number[] } : {}),
     ...(typeof data.imageResultTaskId === 'string' ? { imageResultTaskId: data.imageResultTaskId } : {}),
     ...(typeof data.mediaTaskId === 'string' ? { mediaTaskId: data.mediaTaskId } : {}),
   };

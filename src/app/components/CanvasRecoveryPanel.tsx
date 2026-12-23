@@ -14,7 +14,7 @@ export type CanvasRecoveryPanelProps = {
   onRetry: () => void;
   onSaveBackup: () => Promise<boolean>;
   onDownload: () => boolean;
-  onReload: () => Promise<void>;
+  onReload: () => Promise<boolean | void>;
   onRestore: () => Promise<boolean>;
   onClose: () => void;
 };

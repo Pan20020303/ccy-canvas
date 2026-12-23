@@ -104,9 +104,9 @@ it('preserves a custom edge color when selection emphasis is enabled', () => {
   expect(document.getElementById('e-base')?.style.stroke).toBe('rgb(255, 136, 0)');
 });
 
-it('keeps the selected-edge delete action and undo capture', () => {
+it('leaves the single undo snapshot for selected-edge deletion to the store', () => {
   mount(true);
   act(() => (document.querySelector('button[title="删除连线"]') as HTMLButtonElement).click());
-  expect(harness.store.getState().pushUndoSnapshot).toHaveBeenCalledTimes(1);
+  expect(harness.store.getState().pushUndoSnapshot).not.toHaveBeenCalled();
   expect(harness.store.getState().onEdgesChange).toHaveBeenCalledWith([{ type: 'remove', id: 'e' }]);
 });

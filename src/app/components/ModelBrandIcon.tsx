@@ -1,50 +1,40 @@
-import { useEffect, useState, type CSSProperties, type ComponentType } from 'react';
-import Baidu from '@lobehub/icons/es/Baidu/components/Color';
-import Bfl from '@lobehub/icons/es/Bfl/components/Mono';
-import Claude from '@lobehub/icons/es/Claude/components/Color';
-import DeepSeek from '@lobehub/icons/es/DeepSeek/components/Color';
-import Doubao from '@lobehub/icons/es/Doubao/components/Color';
-import ElevenLabs from '@lobehub/icons/es/ElevenLabs/components/Mono';
-import Gemini from '@lobehub/icons/es/Gemini/components/Color';
-import Google from '@lobehub/icons/es/Google/components/Color';
-import Hailuo from '@lobehub/icons/es/Hailuo/components/Color';
-import Hunyuan from '@lobehub/icons/es/Hunyuan/components/Color';
-import Ideogram from '@lobehub/icons/es/Ideogram/components/Mono';
-import Kling from '@lobehub/icons/es/Kling/components/Color';
-import Luma from '@lobehub/icons/es/Luma/components/Color';
-import Minimax from '@lobehub/icons/es/Minimax/components/Color';
-import Moonshot from '@lobehub/icons/es/Moonshot/components/Mono';
-import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono';
-import Qwen from '@lobehub/icons/es/Qwen/components/Color';
-import Recraft from '@lobehub/icons/es/Recraft/components/Mono';
-import Runway from '@lobehub/icons/es/Runway/components/Mono';
-import Stability from '@lobehub/icons/es/Stability/components/Color';
-import Stepfun from '@lobehub/icons/es/Stepfun/components/Color';
-import Suno from '@lobehub/icons/es/Suno/components/Mono';
-import Tencent from '@lobehub/icons/es/Tencent/components/Color';
-import Vidu from '@lobehub/icons/es/Vidu/components/Color';
-import Volcengine from '@lobehub/icons/es/Volcengine/components/Color';
-import Zhipu from '@lobehub/icons/es/Zhipu/components/Color';
+import { useEffect, useState } from 'react';
+import Baidu from '@lobehub/icons-static-svg/icons/baidu-color.svg';
+import Bfl from '@lobehub/icons-static-svg/icons/bfl.svg';
+import Claude from '@lobehub/icons-static-svg/icons/claude-color.svg';
+import DeepSeek from '@lobehub/icons-static-svg/icons/deepseek-color.svg';
+import Doubao from '@lobehub/icons-static-svg/icons/doubao-color.svg';
+import ElevenLabs from '@lobehub/icons-static-svg/icons/elevenlabs.svg';
+import Gemini from '@lobehub/icons-static-svg/icons/gemini-color.svg';
+import Hailuo from '@lobehub/icons-static-svg/icons/hailuo-color.svg';
+import Hunyuan from '@lobehub/icons-static-svg/icons/hunyuan-color.svg';
+import Ideogram from '@lobehub/icons-static-svg/icons/ideogram.svg';
+import Kling from '@lobehub/icons-static-svg/icons/kling-color.svg';
+import Luma from '@lobehub/icons-static-svg/icons/luma-color.svg';
+import Moonshot from '@lobehub/icons-static-svg/icons/moonshot.svg';
+import OpenAI from '@lobehub/icons-static-svg/icons/openai.svg';
+import Qwen from '@lobehub/icons-static-svg/icons/qwen-color.svg';
+import Recraft from '@lobehub/icons-static-svg/icons/recraft.svg';
+import Runway from '@lobehub/icons-static-svg/icons/runway.svg';
+import Stability from '@lobehub/icons-static-svg/icons/stability-color.svg';
+import Stepfun from '@lobehub/icons-static-svg/icons/stepfun-color.svg';
+import Suno from '@lobehub/icons-static-svg/icons/suno.svg';
+import Vidu from '@lobehub/icons-static-svg/icons/vidu-color.svg';
+import Zhipu from '@lobehub/icons-static-svg/icons/zhipu-color.svg';
 
 import { getModelBrand, type ModelBrandKind } from '../model-brands';
 
-type LobeIconComponent = ComponentType<{
-  className?: string;
-  size?: number | string;
-  style?: CSSProperties;
-}>;
-
-const LOBE_ICON_BY_KIND: Partial<Record<ModelBrandKind, LobeIconComponent>> = {
+// Keep the original monochrome marks theme-aware without bundling a second UI library.
+const LOBE_ICON_BY_KIND: Partial<Record<ModelBrandKind, string>> = {
   claude: Claude,
   deepseek: DeepSeek,
   doubao: Doubao,
   elevenlabs: ElevenLabs,
   flux: Bfl,
-  gemini: Gemini || Google,
+  gemini: Gemini,
   gpt: OpenAI,
-  grok: undefined,
-  hailuo: Hailuo || Minimax,
-  hunyuan: Hunyuan || Tencent,
+  hailuo: Hailuo,
+  hunyuan: Hunyuan,
   ideogram: Ideogram,
   kling: Kling,
   luma: Luma,
@@ -57,10 +47,12 @@ const LOBE_ICON_BY_KIND: Partial<Record<ModelBrandKind, LobeIconComponent>> = {
   stepfun: Stepfun,
   suno: Suno,
   vidu: Vidu,
-  volcengine: Doubao || Volcengine,
+  volcengine: Doubao,
   zhipu: Zhipu,
   ernie: Baidu,
 };
+
+const MONOCHROME_ICONS = new Set([Bfl, ElevenLabs, Ideogram, Moonshot, OpenAI, Recraft, Runway, Suno]);
 
 const VALID_ICON_KINDS = new Set<ModelBrandKind>([
   'midjourney', 'qwen', 'sora', 'runway', 'suno', 'seedance', 'gpt', 'flux',
@@ -97,7 +89,7 @@ export function ModelBrandIcon({
   const brand = getModelBrand(model, vendor, providerName);
   const explicitKind = normalizeIconKey(iconKey);
   const kind = explicitKind ?? brand.kind;
-  const OfficialIcon = LOBE_ICON_BY_KIND[kind];
+  const icon = LOBE_ICON_BY_KIND[kind];
   const safeIconUrl = isSafeIconURL(iconUrl) ? iconUrl : "";
 
   return (
@@ -116,8 +108,10 @@ export function ModelBrandIcon({
           style={{ width: size, height: size }}
           onError={() => setUrlFailed(true)}
         />
-      ) : OfficialIcon ? (
-        <OfficialIcon size={size} style={{ display: 'block', flex: 'none' }} />
+      ) : icon && MONOCHROME_ICONS.has(icon) ? (
+        <span aria-hidden style={{ width: size, height: size, backgroundColor: 'currentColor', mask: `url("${icon}") center / contain no-repeat` }} />
+      ) : icon ? (
+        <img alt="" width={size} height={size} src={icon} />
       ) : (
         <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden>
           {renderShape(kind, brand.color)}

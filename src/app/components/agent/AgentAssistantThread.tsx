@@ -27,9 +27,8 @@ import {
   groupPartByType,
   useAssistantDataUI,
   useExternalStoreRuntime,
-  useMessage,
-  useThreadListItem,
-  useThreadListItemRuntime,
+  useAui,
+  useAuiState,
   type ExternalStoreAdapter,
   type ExternalStoreThreadListAdapter,
   type ThreadMessageLike,
@@ -258,7 +257,7 @@ async function copyTextRobust(text: string): Promise<boolean> {
  *  不用 ActionBarPrimitive.Copy —— 它依赖 clipboard API,http 环境点了没反应。 */
 const MessageActionBar: FC<{ align: "start" | "end"; zh: boolean; onEdit?: () => void }> = ({ align, zh, onEdit }) => {
   const [copied, setCopied] = useState(false);
-  const getText = useMessage((m) =>
+  const getText = useAuiState(({ message: m }) =>
     m.content
       .filter((p): p is { type: "text"; text: string } => p.type === "text")
       .map((p) => p.text)
@@ -302,14 +301,14 @@ const MessageActionBar: FC<{ align: "start" | "end"; zh: boolean; onEdit?: () =>
 
 function makeUserMessage(zh: boolean, onEditMessage?: (index: number, text: string) => void, getUserEditText?: (index: number) => string): FC {
   return function UserMessage() {
-    const id = useMessage((m) => m.id);
-    // useMessage subscribes through useSyncExternalStore: selectors must return
+    const id = useAuiState(({ message: m }) => m.id);
+    // useAuiState subscribes through useSyncExternalStore: selectors must return
     // primitives here. An array (including m.content itself) can be a fresh
     // snapshot on each read and trigger React #185.
-    const originalText = useMessage((m) => m.content.filter((p): p is { type: "text"; text: string } => p.type === "text").map((p) => p.text).join("\n\n"));
-    const imagesJson = useMessage((m) => JSON.stringify(m.content.filter((p): p is { type: "image"; image: string } => p.type === "image").map((p) => p.image)));
+    const originalText = useAuiState(({ message: m }) => m.content.filter((p): p is { type: "text"; text: string } => p.type === "text").map((p) => p.text).join("\n\n"));
+    const imagesJson = useAuiState(({ message: m }) => JSON.stringify(m.content.filter((p): p is { type: "image"; image: string } => p.type === "image").map((p) => p.image)));
     const images = JSON.parse(imagesJson) as string[];
-    const videosJson = useMessage(m => JSON.stringify(m.metadata.custom.videos ?? []));
+    const videosJson = useAuiState(({ message: m }) => JSON.stringify(m.metadata.custom.videos ?? []));
     const videos = JSON.parse(videosJson) as AgentVideoReference[];
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState(originalText);
@@ -380,9 +379,9 @@ export function CanvasOpCard({ data }: { data: CanvasOperationPart["data"] }) {
 
 function makeAssistantMessage(zh: boolean): FC {
   return function AssistantMessage() {
-    const progressJson = useMessage(m => JSON.stringify(m.metadata.custom?.progress ?? null));
+    const progressJson = useAuiState(({ message: m }) => JSON.stringify(m.metadata.custom?.progress ?? null));
     const progress = useMemo(() => JSON.parse(progressJson) as AgentTaskProgressState | null, [progressJson]);
-    const hasText = useMessage(m => m.content.some(part => part.type === "text" && part.text.trim().length > 0));
+    const hasText = useAuiState(({ message: m }) => m.content.some(part => part.type === "text" && part.text.trim().length > 0));
     // 注册画布变更卡的命名渲染器（assistant-ui 的官方 data-part 扩展点）。
     // 必须在消息组件内部注册：useAssistantDataUI 依赖 useAui() 上下文。
     useAssistantDataUI({
@@ -531,8 +530,8 @@ export function AgentThreadList({ zh }: { zh: boolean }) {
 const AgentThreadListItem: FC = () => {
   // 直接调 runtime 的 delete —— ThreadListItemPrimitive.Delete 受 capability
   // gate 影响,ExternalStore 下可能整个不渲染/无响应。
-  const itemRuntime = useThreadListItemRuntime();
-  const title = useThreadListItem((item) => item.title);
+  const aui = useAui();
+  const title = useAuiState((state) => state.threadListItem.title);
   // 删除前二次确认(portal 小弹窗):防误触,删了不可恢复。
   const [confirming, setConfirming] = useState(false);
   return (
@@ -571,7 +570,7 @@ const AgentThreadListItem: FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setConfirming(false); void itemRuntime.delete(); }}
+                    onClick={() => { setConfirming(false); void aui.threadListItem().delete(); }}
                     className="rounded-md border border-rose-400/40 bg-rose-500/20 px-3 py-1.5 text-[11.5px] text-rose-100 transition hover:bg-rose-500/35"
                   >
                     删除

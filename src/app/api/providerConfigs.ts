@@ -1,3 +1,4 @@
+import { sessionRequest } from "../session-request";
 import { ApiClientError, apiClient, resolveApiUrl } from "./client";
 import { publishRuntimeInvalidation } from "../runtimeInvalidation";
 
@@ -1884,9 +1885,7 @@ export async function toggleProviderConfigStatus(
 // User App API
 // ---------------------------------------------------------------------------
 
-export function listAppProviderConfigs(): Promise<AppProviderConfig[]> {
-  return apiClient.get<AppProviderConfig[]>("/api/app/provider-configs");
-}
+export const listAppProviderConfigs = sessionRequest(() => apiClient.get<AppProviderConfig[]>("/api/app/provider-configs"));
 
 // ---------------------------------------------------------------------------
 // Generation
@@ -1962,6 +1961,7 @@ export function generate(
  *  Cookies (ccy_session) go via credentials:'include'. */
 export function generateStream(
   body: {
+    request_id?: string;
     model: string;
     prompt: string;
     provider_config_id?: string;
@@ -1975,7 +1975,10 @@ export function generateStream(
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      ...body,
+      request_id: body.request_id || globalThis.crypto?.randomUUID?.() || `stream-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    }),
     signal,
   });
 }

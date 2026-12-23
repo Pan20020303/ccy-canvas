@@ -2,22 +2,27 @@ import React, { Suspense, forwardRef, useCallback, useEffect, useMemo, useRef, u
 import { createPortal } from 'react-dom';
 import { Canvas, ThreeEvent, useFrame, useThree } from '@react-three/fiber';
 import { CameraControls, Grid, TransformControls, useGLTF } from '@react-three/drei';
-import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { DirectorActor, StagePlayback, Billboard } from './DirectorActor';
+import { DirectorTimeline, MotionPicker } from './DirectorMotionPanel';
+import { bodyTypeOf, BODY_TYPES, BODY_TYPE_IDS, DEFAULT_ACTOR, DEFAULT_POSE, MODEL_URL, POSE_PRESETS, type ActorTransform } from './director-actors';
+import { frameTime, readTransform, travelAt, travelOf, withoutStageHelpers, type Clip, type StageClock } from './director-motion';
 import {
   X, Camera, Loader2, Move3D, RotateCw, Maximize2, Plus, Video as VideoIcon, Trash2, UserPlus,
-  RefreshCw, PersonStanding, Settings2, ChevronDown, Eye, Lock,
+  RefreshCw, PersonStanding, Settings2, ChevronDown, Eye,
   ListTree, Boxes, HelpCircle, Search, Users, User, Globe2, Type, Monitor,
   Magnet, Undo2, Redo2, ArrowDown, RectangleHorizontal, Image as ImageLucide, Film, UploadCloud,
 } from 'lucide-react';
 import * as THREE from 'three';
 
-import { useStore } from '../../store';
+import { useStore, useActiveProjectReadOnly } from '../../store';
+import { DirectorHistory } from './director-history';
+import { compositionPreviews } from './director-composition';
 import { uploadFile } from '../../api/projects';
 import { generateStream } from '../../api/providerConfigs';
 import { toRenderableMediaUrl } from '../../reference-media';
 import type { DirectorStageData, ActorPose } from './DirectorStageNode';
 import { PROP_DEFS, PropMesh, propDefOf, type PropTransform } from './director-props';
-import { buildBlockingPrompt, parseBlockingPlan, pickVisionModel } from './director-blocking';
+import { buildBlockingPrompt, parseBlockingPlan, pickVisionModel, stagePlaneSize } from './director-blocking';
 
 /**
  * Full-screen 3D 导演台编辑器.
@@ -36,51 +41,6 @@ type SpecCaptureFn = (cam: CameraSpec, opts?: { longSide?: number }) => string |
 type TransformMode = 'translate' | 'rotate' | 'scale';
 type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '21:9';
 
-type ActorTransform = {
-  id: string;
-  /** 体型 id —— 'mannequin-standard' / 'mannequin-female' / 'mannequin-child'
-   *  / 'mannequin-sturdy' / 'mannequin-slim'. Mannequin 内部按 BODY_TYPES 表
-   *  调比例 + 默认色. */
-  assetId: string;
-  label: string;
-  position: [number, number, number];
-  rotationY: number;                      // 老字段, 仅 Y 轴弧度
-  scale: number;                          // 老字段, uniform
-  /** 新:全 XYZ 旋转 (弧度). 未设时回落到 [0, rotationY, 0]. */
-  rotation?: [number, number, number];
-  /** 新:全 XYZ 缩放. 未设时回落到 [scale, scale, scale]. */
-  scaleXYZ?: [number, number, number];
-  /** 新:整体着色, 未设时用 BODY_TYPES[assetId].defaultColor. */
-  color?: string;
-  pose?: ActorPose;
-};
-
-/** 体型预设表 —— 5 种内置素体. assetId 用作 key.
- *
- *  glbUrl: 如果 public/mannequins/ 下面放了对应的 GLB,会优先用真模型.
- *  没有放就 fallback 到 procedural primitive 版本. 见
- *  public/mannequins/README.md 介绍怎么获取 CC0 / 免费素材. */
-// 配色（2026-07 参考对齐）：从暖米色改为中性浅石墨灰 — 参考产品的素体是
-// 无色温的雕塑灰，暖色调来自灯光而不是材质本身。
-// 2026-07:五个体型共用一个高质量绑定模型(three.js 示例库的 Mixamo X Bot,
-// 标准 mixamorig 骨架 + 手指骨),按 widthMul/heightMul 派生体型差异。
-// 想按体型换不同模型,放不同的 glb 再把 glbUrl 指过去即可。
-const BODY_TYPES: Record<string, { label: string; defaultColor: string; widthMul: number; heightMul: number; headBoost: number; glbUrl: string }> = {
-  'mannequin-standard': { label: '标准素体', defaultColor: '#c9ccd1', widthMul: 1.00, heightMul: 1.00, headBoost: 1.00, glbUrl: '/mannequins/xbot.glb' },
-  'mannequin-female':   { label: '女性素体', defaultColor: '#d3d5d9', widthMul: 0.92, heightMul: 0.96, headBoost: 1.00, glbUrl: '/mannequins/xbot.glb' },
-  'mannequin-child':    { label: '儿童素体', defaultColor: '#d8dadd', widthMul: 0.78, heightMul: 0.72, headBoost: 1.18, glbUrl: '/mannequins/xbot.glb' },
-  'mannequin-sturdy':   { label: '壮实素体', defaultColor: '#bfc2c7', widthMul: 1.14, heightMul: 1.02, headBoost: 0.98, glbUrl: '/mannequins/xbot.glb' },
-  'mannequin-slim':     { label: '纤细素体', defaultColor: '#ced1d5', widthMul: 0.88, heightMul: 1.04, headBoost: 1.00, glbUrl: '/mannequins/xbot.glb' },
-};
-const BODY_TYPE_IDS = Object.keys(BODY_TYPES);
-function bodyTypeOf(assetId: string) {
-  return BODY_TYPES[assetId] ?? BODY_TYPES['mannequin-standard'];
-}
-
-// 2026-07:换上真模型(xbot.glb, Mixamo 骨架)后重新启用蒙皮素体;
-// 程序化胶囊素体保留作 GLB 加载失败时的回落。
-const USE_SKINNED_GLB = true;
-
 type CameraSpec = {
   id: string;
   label: string;
@@ -91,42 +51,10 @@ type CameraSpec = {
   /** 荷兰角(绕视轴滚转,弧度)。主视口的 CameraControls 不支持 roll,
    *  只在离屏出图 / 实时预览里生效。 */
   roll?: number;
-  /** "应用视图到此机位"时拍下的快照. 每个机位只保留一份,
-   *  下次再 apply 直接覆盖. 显示在右下角面板里. */
-  previewImage?: string;
 };
 
 type SelectionKind = 'actor' | 'camera' | 'prop';
 type Selection = { kind: SelectionKind; id: string; obj: THREE.Object3D };
-
-const DEFAULT_POSE: Required<ActorPose> = {
-  torso: [0, 0, 0],
-  head: [0, 0, 0],
-  shoulderL: [0, 0, 0],
-  shoulderR: [0, 0, 0],
-  elbowL: [0, 0, 0],
-  elbowR: [0, 0, 0],
-  hipL: [0, 0, 0],
-  hipR: [0, 0, 0],
-  kneeL: [0, 0, 0],
-  kneeR: [0, 0, 0],
-  wristL: [0, 0, 0],
-  wristR: [0, 0, 0],
-  ankleL: [0, 0, 0],
-  ankleR: [0, 0, 0],
-};
-
-const DEFAULT_ACTOR: ActorTransform = {
-  id: 'actor-default',
-  assetId: 'mannequin-standard',
-  label: '角色A',
-  position: [0, 0, 0],
-  rotationY: 0,
-  scale: 1,
-  // 自然站立(双臂下垂),不是 T-pose —— 数值同 POSE_PRESETS['站立']
-  // (它声明在下面,模块顶层引用会 TDZ,这里直接写字面量)。
-  pose: { ...DEFAULT_POSE, shoulderL: [0, 0, -1.4], shoulderR: [0, 0, 1.4] },
-};
 
 const DEFAULT_CAMERA: CameraSpec = {
   id: 'cam-1',
@@ -239,622 +167,8 @@ const CAMERA_PRESETS: CameraPresetDef[] = [
   { id: 'pov',         zh: 'POV 第一视角',  en: 'POV',            az: 0,    el: 0,   dist: 0,   fov: 62, pov: true },
 ];
 
-/** 姿势预设 —— 用 Math.PI 表达的关节欧拉角.
- *
- *  ★ 重要标定 ★
- *  -------------
- *  Mixamo X Bot 的 **bind pose 是 T-pose** (双臂水平外伸),不是自然站立.
- *  我们的预设以"自然站立 = 双臂自然下垂"作 baseline,所以:
- *    - 'T型' 预设 = 全 0(就是 bind pose,不动)
- *    - 所有其他预设(站立 / 行走 / 坐姿 / ...) 都要先把双臂"扣"到身侧,
- *      再叠加动作. ARMS_DOWN_L / ARMS_DOWN_R 是这两块基线.
- *
- *  规则:
- *    1. 宁可"动作小一点"也不让网格穿过身体(防穿模).
- *       用户嫌不够大可以切到「微调」Tab 用滑杆放大.
- *    2. 所有 shoulder Z 数值都是相对身侧(±)的角位移,不直接用 ±PI/2.
- *    3. 肘 / 髋 / 膝的 X 旋转方向跟 Mixamo 局部坐标对齐:
- *         elbow.x > 0  → 前臂折回去(屈肘)
- *         hip.x   < 0  → 大腿往身前抬(屈髋)
- *         knee.x  > 0  → 小腿往后折(屈膝)
- *
- *  procedural 素体(当前默认渲染路径, USE_SKINNED_GLB=false)的建模 rest
- *  是 arms-down、肩部旋向与 Mixamo 镜像 —— Mannequin 内部做了一次基准
- *  换算(shL/shR/elL/elR),预设数值本身保持 T-pose 基准约定不动.
- */
 const PI = Math.PI;
-const ARMS_DOWN_L: [number, number, number] = [0, 0, -1.4];  // ≈ -80°, 左臂从 T-pose 收到身侧
-const ARMS_DOWN_R: [number, number, number] = [0, 0,  1.4];  // 镜像
-
-const POSE_PRESETS: Record<string, ActorPose> = {
-  // 'T型' = bind pose, 双臂水平外伸
-  'T型': DEFAULT_POSE,
-
-  // 'L 站立': 自然站立, 双臂垂在身侧
-  '站立': {
-    ...DEFAULT_POSE,
-    shoulderL: ARMS_DOWN_L,
-    shoulderR: ARMS_DOWN_R,
-  },
-
-  // 行走: 步伐 + 自然摆臂. 全部数值都从 arms-down baseline 起算.
-  '行走': {
-    ...DEFAULT_POSE,
-    shoulderL: [PI / 7, 0, ARMS_DOWN_L[2]],   // 左臂往后摆一点
-    shoulderR: [-PI / 7, 0, ARMS_DOWN_R[2]],  // 右臂往前摆一点
-    hipL: [-PI / 10, 0, 0],                   // 左腿迈前
-    hipR: [PI / 10, 0, 0],                    // 右腿在后
-    kneeL: [PI / 14, 0, 0],
-  },
-
-  // 跑步: 大幅摆臂 + 大步幅 + 微前倾. 肘部弯曲跑步姿态.
-  '跑步': {
-    ...DEFAULT_POSE,
-    torso: [PI / 14, 0, 0],
-    shoulderL: [PI / 3, 0, ARMS_DOWN_L[2]],
-    shoulderR: [-PI / 3, 0, ARMS_DOWN_R[2]],
-    elbowL: [PI / 2, 0, 0],
-    elbowR: [PI / 2, 0, 0],
-    hipL: [-PI / 4, 0, 0],
-    hipR: [PI / 5, 0, 0],
-    kneeL: [PI / 3, 0, 0],
-    kneeR: [PI / 7, 0, 0],
-  },
-
-  // 坐姿: 髋屈 90°, 膝屈 90°, 双臂垂在身侧
-  '坐姿': {
-    ...DEFAULT_POSE,
-    shoulderL: ARMS_DOWN_L,
-    shoulderR: ARMS_DOWN_R,
-    hipL: [-PI / 2, 0, 0],
-    hipR: [-PI / 2, 0, 0],
-    kneeL: [PI / 2, 0, 0],
-    kneeR: [PI / 2, 0, 0],
-  },
-
-  // 蹲下: 深蹲, 躯干前倾配重, 双臂略前伸保持平衡
-  '蹲下': {
-    ...DEFAULT_POSE,
-    shoulderL: [PI / 5, 0, ARMS_DOWN_L[2] * 0.92],
-    shoulderR: [-PI / 5, 0, ARMS_DOWN_R[2] * 0.92],
-    torso: [PI / 6, 0, 0],
-    hipL: [-PI / 1.5, 0, 0],
-    hipR: [-PI / 1.5, 0, 0],
-    kneeL: [PI / 1.2, 0, 0],
-    kneeR: [PI / 1.2, 0, 0],
-  },
-
-  // 招手: 左臂保持下垂, 右臂抬到耳边稍弯
-  '招手': {
-    ...DEFAULT_POSE,
-    shoulderL: ARMS_DOWN_L,
-    shoulderR: [0, 0, -PI / 2.2],      // 右臂从 T-pose 反向旋转, 抬到斜上方
-    elbowR: [0, 0, -PI / 3.5],         // 前臂折向头
-  },
-  // 举手: 左臂下垂, 右臂直直伸向天空 (从 T-pose 再多一档 ~70°)
-  '举手': {
-    ...DEFAULT_POSE,
-    shoulderL: ARMS_DOWN_L,
-    shoulderR: [0, 0, -PI / 1.4],   // ≈ -128°: 从 T-pose 沿头顶方向旋转
-  },
-
-  // 叉腰: 双手按在髋上, 上臂略向外抬, 肘大幅屈, 手腕落到髋骨
-  '叉腰': {
-    ...DEFAULT_POSE,
-    shoulderL: [PI / 12, 0, ARMS_DOWN_L[2] + PI / 8],  // 略外抬留出肘空间
-    shoulderR: [PI / 12, 0, ARMS_DOWN_R[2] - PI / 8],
-    elbowL: [PI / 2.2, 0, 0],  // 屈肘往身前折
-    elbowR: [PI / 2.2, 0, 0],
-  },
-
-  // 思考: 左臂下垂, 右肘屈起手扶下巴, 头微歪
-  '思考': {
-    ...DEFAULT_POSE,
-    shoulderL: ARMS_DOWN_L,
-    shoulderR: [PI / 4, 0, ARMS_DOWN_R[2] * 0.7],  // 右上臂略前 + 略外抬
-    elbowR: [PI / 1.6, 0, 0],                      // 大角度屈肘, 手到下巴
-    head: [PI / 16, PI / 16, PI / 22],             // 微点头 + 微歪头
-  },
-
-  // 拍照: 双臂前举, 双肘屈 ~60° 模拟端相机
-  '拍照': {
-    ...DEFAULT_POSE,
-    shoulderL: [PI / 2.4, 0, ARMS_DOWN_L[2] + PI / 7],   // 前举 + 向中收
-    shoulderR: [PI / 2.4, 0, ARMS_DOWN_R[2] - PI / 7],
-    elbowL: [PI / 3, 0, 0],
-    elbowR: [PI / 3, 0, 0],
-  },
-
-  // 指向: 左臂下垂, 右臂前伸指向远处 (肩前举 + 略外展)
-  '指向': {
-    ...DEFAULT_POSE,
-    shoulderL: ARMS_DOWN_L,
-    shoulderR: [PI / 2.2, 0, ARMS_DOWN_R[2] * 0.5],   // 抬到接近水平指前
-  },
-};
-
 const PRESET_KEYS = Object.keys(POSE_PRESETS);
-
-/** ============================================================
- *  Mannequin —— 程序化关节素体
- *  ============================================================
- *  以髋为根,层级:pelvis → (torso → (chest → neck → head + shoulders → arms))
- *                       → hips → legs. 每个关节是一个 <group>,姿势数据是
- *  各关节的欧拉角. T-pose 时所有角度都是 0,人物自然下垂站立. */
-
-// 暖白皮调代替原来的纯灰,接近木质艺用人偶 + 现代姿势 reference 工具.
-// 这三个常量是"标准素体"的默认值;Mannequin 内部按 bodyType + actor.color
-// 实时派生出 light / deep 两档,所以这里更多是给 CameraMarker 等其他场景
-// 物件兜底用.
-const POSE_MAT = '#c9ccd1';      // 主肢体表面色 —— 中性雕塑灰（参考色调）
-const POSE_MAT_DEEP = '#a9adb3'; // 关节/腹/下肢深一档
-const POSE_HEAD = '#d8dade';     // 头/颈/手 略亮,做高光区
-
-/** Hex 颜色 +/- 亮度. amount 在 [-1, 1] 之间. 用于从用户选的 actor.color
- *  自动派生关节深色和高光浅色,避免再让用户挑两次. */
-function shadeColor(hex: string, amount: number): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return hex;
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  const mix = (c: number) => Math.max(0, Math.min(255, Math.round(c + 255 * amount)));
-  const toHex = (n: number) => n.toString(16).padStart(2, '0');
-  return `#${toHex(mix(r))}${toHex(mix(g))}${toHex(mix(b))}`;
-}
-
-const Mannequin = forwardRef<THREE.Group, {
-  actor: ActorTransform;
-  selected: boolean;
-  onSelect: (id: string, obj: THREE.Object3D) => void;
-  labelScale?: number;
-}>(function Mannequin({ actor, selected, onSelect, labelScale = 1 }, ref) {
-  const groupRef = useRef<THREE.Group>(null!);
-  const setRef = useCallback((g: THREE.Group | null) => {
-    groupRef.current = g!;
-    if (typeof ref === 'function') ref(g);
-    else if (ref) (ref as React.MutableRefObject<THREE.Group | null>).current = g;
-  }, [ref]);
-
-  const handleClick = (e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation();
-    if (groupRef.current) onSelect(actor.id, groupRef.current);
-  };
-
-  const p = { ...DEFAULT_POSE, ...(actor.pose ?? {}) };
-  // ★ 基准换算 ★ 预设/滑杆的数值约定沿用 Mixamo T-pose 基准(shoulder z
-  // ∓1.4 = 双臂下垂、elbow x>0 = 屈肘)。程序化素体的建模 rest 是「双臂
-  // 自然下垂、手臂沿 -Y」,肩部零点和旋向都不同 —— 在应用层换算一次,让
-  // 同一份预设在数据层语义不变(2026-07 反馈:站立在素体上显示成 T-pose)。
-  const shL: [number, number, number] = [p.shoulderL[0], p.shoulderL[1], -(p.shoulderL[2] + 1.4)];
-  const shR: [number, number, number] = [p.shoulderR[0], p.shoulderR[1], -(p.shoulderR[2] - 1.4)];
-  const elL: [number, number, number] = [-p.elbowL[0], p.elbowL[1], p.elbowL[2]];
-  const elR: [number, number, number] = [-p.elbowR[0], p.elbowR[1], p.elbowR[2]];
-  // 体型 → 内部比例 (宽 / 高 / 头大小放大系数). 这是相对 actor.scale 之上
-  // 再叠加的一层 "形态调整",让女性 / 儿童 / 壮实 / 纤细看起来不像同一
-  // 个人盖印章.
-  const bt = bodyTypeOf(actor.assetId);
-  const bodyColor = actor.color || bt.defaultColor;
-  const bodyColorDeep = shadeColor(bodyColor, -0.12);
-  const bodyColorLight = shadeColor(bodyColor, 0.08);
-
-  // 兼容 + 新字段:rotation > rotationY, scaleXYZ > scale (uniform).
-  const finalRotation: [number, number, number] = actor.rotation ?? [0, actor.rotationY, 0];
-  const finalScale: [number, number, number] = actor.scaleXYZ ?? [actor.scale, actor.scale, actor.scale];
-
-  return (
-    <group
-      ref={setRef}
-      name={`stage-actor-${actor.id}`}
-      position={actor.position}
-      rotation={finalRotation}
-      scale={[finalScale[0] * bt.widthMul, finalScale[1] * bt.heightMul, finalScale[2] * bt.widthMul]}
-      onClick={handleClick}
-    >
-      {/* 髋部根 (y=0.92 是站立髋高度) —— 比例参考真人 7.5 头身, 用胶囊
-          / 球关节 / 锥型四肢替换原始的纯柱体, 更接近木质艺用人偶. */}
-      <group position={[0, 0.92, 0]}>
-        {/* 髋盆 —— 上窄下宽倒梯形, 用胶囊侧面观更自然 */}
-        <mesh castShadow>
-          <capsuleGeometry args={[0.13, 0.08, 6, 16]} />
-          <meshStandardMaterial color={bodyColorDeep} roughness={0.6} metalness={0.05} />
-        </mesh>
-
-        {/* 躯干 (relative to pelvis top) */}
-        <group position={[0, 0.08, 0]} rotation={p.torso}>
-          {/* 腰部窄 → 胸部宽: 用两段叠加做沙漏腰线 */}
-          <mesh position={[0, 0.04, 0]} castShadow>
-            <capsuleGeometry args={[0.12, 0.06, 6, 16]} />
-            <meshStandardMaterial color={bodyColorDeep} roughness={0.6} />
-          </mesh>
-          {/* 上胸 —— 一整段平滑胶囊, 不再叠加胸肌/腹肌/锁骨小球.
-              所有"肌肉块"用堆球的方式都会出现"贴疙瘩"感, 体型靠 light
-              + rim 光的明暗去暗示, 而不是几何凸起. */}
-          <mesh position={[0, 0.2, 0]} castShadow>
-            <capsuleGeometry args={[0.155, 0.18, 8, 20]} />
-            <meshStandardMaterial color={bodyColor} roughness={0.5} />
-          </mesh>
-
-          {/* 颈+头 */}
-          <group position={[0, 0.34, 0]}>
-            <mesh position={[0, 0.04, 0]} castShadow>
-              <cylinderGeometry args={[0.048, 0.058, 0.08, 16]} />
-              <meshStandardMaterial color={bodyColorLight} roughness={0.5} />
-            </mesh>
-            <group position={[0, 0.08, 0]} rotation={p.head} scale={bt.headBoost}>
-              {/* 头 —— 蛋形 (Y 拉长 18%) 比正球更像人头. headBoost > 1
-                  时整个头节点都放大,儿童素体看起来头大身小. */}
-              <mesh position={[0, 0.13, 0]} castShadow scale={[1, 1.18, 1]}>
-                <sphereGeometry args={[0.115, 24, 24]} />
-                <meshStandardMaterial color={bodyColorLight} roughness={0.5} />
-              </mesh>
-              {/* 下颌微微外凸, 让侧面有人脸形状 */}
-              <mesh position={[0, 0.05, 0.025]} castShadow>
-                <sphereGeometry args={[0.075, 16, 16]} />
-                <meshStandardMaterial color={bodyColorLight} roughness={0.5} />
-              </mesh>
-              <Billboard text={actor.label} position={[0, 0.4, 0]} scale={labelScale} />
-            </group>
-          </group>
-
-          {/* 左肩 + 左臂 —— 单段上臂胶囊 (无凸起肌肉) + 肘关节球 + 前臂
-              + 手. 主体用 capsule 而非 cylinder, 两端自然圆润. */}
-          <group position={[-0.18, 0.22, 0]} rotation={shL}>
-            {/* 三角肌大球 */}
-            <mesh castShadow scale={[1.15, 1, 1.05]}>
-              <sphereGeometry args={[0.062, 16, 16]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.5} />
-            </mesh>
-            {/* 上臂 —— capsule 比 cylinder 更连贯 */}
-            <mesh position={[0, -0.19, 0]} castShadow>
-              <capsuleGeometry args={[0.045, 0.28, 6, 16]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.55} />
-            </mesh>
-            <group position={[0, -0.36, 0]} rotation={elL}>
-              <mesh castShadow>
-                <sphereGeometry args={[0.04, 14, 14]} />
-                <meshStandardMaterial color={bodyColor} roughness={0.5} />
-              </mesh>
-              {/* 前臂 capsule —— 略细于上臂 */}
-              <mesh position={[0, -0.17, 0]} castShadow>
-                <capsuleGeometry args={[0.037, 0.24, 6, 16]} />
-                <meshStandardMaterial color={bodyColor} roughness={0.55} />
-              </mesh>
-              {/* 手 —— 腕关节枢轴 + 手掌 + 拇指 */}
-              <group position={[0, -0.36, 0]} rotation={p.wristL}>
-                <mesh castShadow scale={[1, 1.5, 0.5]}>
-                  <sphereGeometry args={[0.044, 16, 16]} />
-                  <meshStandardMaterial color={bodyColorLight} roughness={0.55} />
-                </mesh>
-                <mesh position={[0.025, -0.015, 0]} castShadow scale={[1.3, 0.9, 0.55]}>
-                  <sphereGeometry args={[0.02, 10, 10]} />
-                  <meshStandardMaterial color={bodyColorLight} roughness={0.55} />
-                </mesh>
-              </group>
-            </group>
-          </group>
-
-          {/* 右肩 + 右臂 (镜像) */}
-          <group position={[0.18, 0.22, 0]} rotation={shR}>
-            <mesh castShadow scale={[1.15, 1, 1.05]}>
-              <sphereGeometry args={[0.062, 16, 16]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.5} />
-            </mesh>
-            <mesh position={[0, -0.19, 0]} castShadow>
-              <capsuleGeometry args={[0.045, 0.28, 6, 16]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.55} />
-            </mesh>
-            <group position={[0, -0.36, 0]} rotation={elR}>
-              <mesh castShadow>
-                <sphereGeometry args={[0.04, 14, 14]} />
-                <meshStandardMaterial color={bodyColor} roughness={0.5} />
-              </mesh>
-              <mesh position={[0, -0.17, 0]} castShadow>
-                <capsuleGeometry args={[0.037, 0.24, 6, 16]} />
-                <meshStandardMaterial color={bodyColor} roughness={0.55} />
-              </mesh>
-              <group position={[0, -0.36, 0]} rotation={p.wristR}>
-                <mesh castShadow scale={[1, 1.5, 0.5]}>
-                  <sphereGeometry args={[0.044, 16, 16]} />
-                  <meshStandardMaterial color={bodyColorLight} roughness={0.55} />
-                </mesh>
-                <mesh position={[-0.025, -0.015, 0]} castShadow scale={[1.3, 0.9, 0.55]}>
-                  <sphereGeometry args={[0.02, 10, 10]} />
-                  <meshStandardMaterial color={bodyColorLight} roughness={0.55} />
-                </mesh>
-              </group>
-            </group>
-          </group>
-        </group>
-
-        {/* 左髋 + 左腿 —— 平滑 capsule, 没有股四头/腿肚等凸起小球 */}
-        <group position={[-0.08, -0.04, 0]} rotation={p.hipL}>
-          <mesh castShadow scale={[1.05, 1, 1.05]}>
-            <sphereGeometry args={[0.07, 16, 16]} />
-            <meshStandardMaterial color={bodyColor} roughness={0.5} />
-          </mesh>
-          {/* 大腿 capsule —— 全长 0.5 含两端 cap */}
-          <mesh position={[0, -0.26, 0]} castShadow>
-            <capsuleGeometry args={[0.06, 0.4, 6, 16]} />
-            <meshStandardMaterial color={bodyColor} roughness={0.55} />
-          </mesh>
-          <group position={[0, -0.5, 0]} rotation={p.kneeL}>
-            <mesh castShadow>
-              <sphereGeometry args={[0.052, 14, 14]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.5} />
-            </mesh>
-            {/* 小腿 capsule —— 略细 */}
-            <mesh position={[0, -0.17, 0]} castShadow>
-              <capsuleGeometry args={[0.046, 0.24, 6, 16]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.55} />
-            </mesh>
-            {/* 脚 —— 踝关节枢轴 + 脚跟球 + 脚掌长椭球 */}
-            <group position={[0, -0.32, 0]} rotation={p.ankleL}>
-              <mesh position={[0, -0.005, -0.02]} castShadow>
-                <sphereGeometry args={[0.045, 14, 14]} />
-                <meshStandardMaterial color={bodyColorDeep} roughness={0.6} />
-              </mesh>
-              <mesh position={[0, -0.015, 0.075]} castShadow scale={[1.05, 0.45, 2.1]}>
-                <sphereGeometry args={[0.055, 16, 16]} />
-                <meshStandardMaterial color={bodyColorDeep} roughness={0.6} />
-              </mesh>
-            </group>
-          </group>
-        </group>
-
-        {/* 右髋 + 右腿 (镜像) */}
-        <group position={[0.08, -0.04, 0]} rotation={p.hipR}>
-          <mesh castShadow scale={[1.05, 1, 1.05]}>
-            <sphereGeometry args={[0.07, 16, 16]} />
-            <meshStandardMaterial color={bodyColor} roughness={0.5} />
-          </mesh>
-          <mesh position={[0, -0.26, 0]} castShadow>
-            <capsuleGeometry args={[0.06, 0.4, 6, 16]} />
-            <meshStandardMaterial color={bodyColor} roughness={0.55} />
-          </mesh>
-          <group position={[0, -0.5, 0]} rotation={p.kneeR}>
-            <mesh castShadow>
-              <sphereGeometry args={[0.052, 14, 14]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.5} />
-            </mesh>
-            <mesh position={[0, -0.17, 0]} castShadow>
-              <capsuleGeometry args={[0.046, 0.24, 6, 16]} />
-              <meshStandardMaterial color={bodyColor} roughness={0.55} />
-            </mesh>
-            <group position={[0, -0.32, 0]} rotation={p.ankleR}>
-              <mesh position={[0, -0.005, -0.02]} castShadow>
-                <sphereGeometry args={[0.045, 14, 14]} />
-                <meshStandardMaterial color={bodyColorDeep} roughness={0.6} />
-              </mesh>
-              <mesh position={[0, -0.015, 0.075]} castShadow scale={[1.05, 0.45, 2.1]}>
-                <sphereGeometry args={[0.055, 16, 16]} />
-                <meshStandardMaterial color={bodyColorDeep} roughness={0.6} />
-              </mesh>
-            </group>
-          </group>
-        </group>
-      </group>
-
-      {/* 脚下指示圈 */}
-      <mesh position={[0, 0.001, 0]} rotation={[-PI / 2, 0, 0]}>
-        <ringGeometry args={selected ? [0.18, 0.24, 32] : [0.18, 0.21, 32]} />
-        <meshBasicMaterial
-          color={selected ? '#c4b5fd' : '#a78bfa'}
-          transparent
-          opacity={selected ? 0.85 : 0.4}
-          side={THREE.DoubleSide}
-        />
-      </mesh>
-    </group>
-  );
-});
-
-/** ============================================================
- *  SkinnedMannequin —— 真正的 GLB skinned mesh 版本
- *  ============================================================
- *  当 BODY_TYPES[assetId].glbUrl 对应的文件存在时,优先用这个 path:
- *    - useGLTF 加载 (drei 会缓存 + 走 Suspense)
- *    - SkeletonUtils.clone 让多 actor 共享同一份资源也能独立姿态
- *    - findBone 按 Mixamo / Quaternius / Ready Player Me 常见命名 fuzzy
- *      匹配, 不强求严格 bone name
- *    - useFrame 每帧把 actor.pose 应用到对应的 bone.rotation
- *
- *  下面 BONE_NAME_PATTERNS 几个常见名空间都覆盖了, 一般主流 mannequin
- *  rig 不用改就能用. 自定义 rig 加进去也只是加几个字符串. */
-
-const BONE_NAME_PATTERNS: Record<keyof Required<ActorPose>, string[]> = {
-  // 每组末尾的 Skeleton_* / leg_joint_* 是项目自带素体 GLB 的实测骨名
-  // （链条顺序用骨骼世界坐标验证过：肩 0.10m→肘 0.31m→腕 0.45m 离躯干渐远）。
-  torso:     ['Spine', 'Spine1', 'Spine2', 'spine', 'mixamorigSpine', 'Skeleton_torso_joint_2'],
-  head:      ['Head', 'head', 'mixamorigHead', 'Skeleton_neck_joint_2'],
-  shoulderL: ['LeftArm', 'arm_L', 'arm.L', 'LeftShoulder', 'mixamorigLeftArm', 'Skeleton_arm_joint_L__4_'],
-  shoulderR: ['RightArm', 'arm_R', 'arm.R', 'RightShoulder', 'mixamorigRightArm', 'Skeleton_arm_joint_R'],
-  elbowL:    ['LeftForeArm', 'forearm_L', 'forearm.L', 'mixamorigLeftForeArm', 'Skeleton_arm_joint_L__3_'],
-  elbowR:    ['RightForeArm', 'forearm_R', 'forearm.R', 'mixamorigRightForeArm', 'Skeleton_arm_joint_R__2_'],
-  hipL:      ['LeftUpLeg', 'upper_leg_L', 'upper_leg.L', 'thigh_L', 'thigh.L', 'mixamorigLeftUpLeg', 'leg_joint_L_1'],
-  hipR:      ['RightUpLeg', 'upper_leg_R', 'upper_leg.R', 'thigh_R', 'thigh.R', 'mixamorigRightUpLeg', 'leg_joint_R_1'],
-  kneeL:     ['LeftLeg', 'lower_leg_L', 'lower_leg.L', 'shin_L', 'shin.L', 'mixamorigLeftLeg', 'leg_joint_L_2'],
-  kneeR:     ['RightLeg', 'lower_leg_R', 'lower_leg.R', 'shin_R', 'shin.R', 'mixamorigRightLeg', 'leg_joint_R_2'],
-  wristL:    ['LeftHand', 'hand_L', 'hand.L', 'mixamorigLeftHand', 'Skeleton_arm_joint_L__2_'],
-  wristR:    ['RightHand', 'hand_R', 'hand.R', 'mixamorigRightHand', 'Skeleton_arm_joint_R__3_'],
-  ankleL:    ['LeftFoot', 'foot_L', 'foot.L', 'mixamorigLeftFoot', 'leg_joint_L_3'],
-  ankleR:    ['RightFoot', 'foot_R', 'foot.R', 'mixamorigRightFoot', 'leg_joint_R_3'],
-};
-
-/** 骨名归一化 —— 去掉大小写与分隔符差异('mixamorig:LeftArm' / 'hand.L'
- *  / 'arm_L' 全部拉平),不同导出器的命名就都能对上。 */
-function normalizeBoneName(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-function findBoneInScene(root: THREE.Object3D, candidates: string[]): THREE.Bone | null {
-  // pass 1: exact match
-  for (const name of candidates) {
-    let hit: THREE.Bone | null = null;
-    root.traverse((obj) => {
-      if (hit) return;
-      if ((obj as THREE.Bone).isBone && obj.name === name) hit = obj as THREE.Bone;
-    });
-    if (hit) return hit;
-  }
-  // pass 2: 归一化后的 includes 匹配。按候选优先级逐个找(不是按骨骼顺序),
-  // 否则 'LeftShoulder'(锁骨)会先于 'LeftArm'(上臂)命中,肩关节接错骨头。
-  for (const cand of candidates) {
-    const c = normalizeBoneName(cand);
-    let hit: THREE.Bone | null = null;
-    root.traverse((obj) => {
-      if (hit) return;
-      if ((obj as THREE.Bone).isBone && normalizeBoneName(obj.name).includes(c)) {
-        hit = obj as THREE.Bone;
-      }
-    });
-    if (hit) return hit;
-  }
-  return null;
-}
-
-/** ErrorBoundary 包 SkinnedMannequin —— GLB 加载就算最后一步出问题
- *  (网络中断 / 文件损坏 / glTF schema 不兼容), 也不让整个 overlay
- *  whitescreen. 出错时静默回退到 procedural Mannequin. */
-class GLBErrorBoundary extends React.Component<
-  { fallback: React.ReactNode; children: React.ReactNode },
-  { hasError: boolean }
-> {
-  constructor(props: { fallback: React.ReactNode; children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false };
-  }
-  static getDerivedStateFromError() { return { hasError: true }; }
-  componentDidCatch(err: unknown) {
-    console.warn('[DirectorStage] GLB load failed, falling back to procedural mannequin:', err);
-  }
-  render() {
-    return this.state.hasError ? this.props.fallback : this.props.children;
-  }
-}
-
-const SkinnedMannequin = forwardRef<THREE.Group, {
-  actor: ActorTransform;
-  selected: boolean;
-  onSelect: (id: string, obj: THREE.Object3D) => void;
-  labelScale?: number;
-}>(function SkinnedMannequin({ actor, selected, onSelect, labelScale = 1 }, ref) {
-  const bt = bodyTypeOf(actor.assetId);
-  // useGLTF 会 Suspense, 调用方需要在 <Suspense> 里包.
-  const { scene } = useGLTF(bt.glbUrl);
-  const bodyColor = actor.color || bt.defaultColor;
-  // 每个 actor 独立一份 clone, 避免共享 skeleton 一动全动.
-  const cloned = useMemo(() => {
-    const c = cloneSkeleton(scene);
-    const deepColor = shadeColor(bodyColor, -0.35);
-    c.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (mesh.isMesh) {
-        mesh.castShadow = true;
-        // 骨骼大幅摆姿势后包围盒会失真,禁用视锥剔除防止模型被误裁掉。
-        mesh.frustumCulled = false;
-        // 统一雕塑灰材质(参考色调)——覆盖模型自带配色(xbot 是肤色),
-        // 关节件压深一档,和程序化素体一个观感;actor.color 也因此生效。
-        const isJoint = /joint/i.test(mesh.name) || /joint/i.test((mesh.material as THREE.Material)?.name ?? '');
-        mesh.material = new THREE.MeshStandardMaterial({
-          color: isJoint ? deepColor : bodyColor,
-          roughness: isJoint ? 0.5 : 0.58,
-          metalness: 0.05,
-        });
-      }
-    });
-    return c;
-  }, [scene, bodyColor]);
-  const bones = useMemo(() => {
-    // 连 rest 姿态一起存:骨骼在绑定姿态下自带旋转(这套素体的臂骨 rest rx≈-π),
-    // 姿势必须做成 rest + 偏移的加性应用,直接覆盖会把模型拧碎.
-    const map: Partial<Record<keyof ActorPose, { bone: THREE.Bone; rest: THREE.Euler }>> = {};
-    for (const key of Object.keys(BONE_NAME_PATTERNS) as Array<keyof Required<ActorPose>>) {
-      const bone = findBoneInScene(cloned, BONE_NAME_PATTERNS[key]);
-      if (bone) map[key] = { bone, rest: bone.rotation.clone() };
-    }
-    return map;
-  }, [cloned]);
-
-  const groupRef = useRef<THREE.Group>(null!);
-  const setRef = useCallback((g: THREE.Group | null) => {
-    groupRef.current = g!;
-    if (typeof ref === 'function') ref(g);
-    else if (ref) (ref as React.MutableRefObject<THREE.Group | null>).current = g;
-  }, [ref]);
-
-  const handleClick = (e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation();
-    if (groupRef.current) onSelect(actor.id, groupRef.current);
-  };
-
-  // 每帧把 actor.pose 应用到 bone.rotation. 注意:不同 rig 的 bone 本地
-  // 坐标系不一致, 这里直接 Euler 赋值, 用户用同一套滑杆就能微调.
-  useFrame(() => {
-    const p = { ...DEFAULT_POSE, ...(actor.pose ?? {}) };
-    for (const key of Object.keys(BONE_NAME_PATTERNS) as Array<keyof Required<ActorPose>>) {
-      const entry = bones[key];
-      const r = p[key];
-      if (entry && r) {
-        entry.bone.rotation.set(entry.rest.x + r[0], entry.rest.y + r[1], entry.rest.z + r[2]);
-      }
-    }
-  });
-
-  const finalRotation: [number, number, number] = actor.rotation ?? [0, actor.rotationY, 0];
-  const finalScale: [number, number, number] = actor.scaleXYZ ?? [actor.scale, actor.scale, actor.scale];
-
-  return (
-    <group
-      ref={setRef}
-      name={`stage-actor-${actor.id}`}
-      position={actor.position}
-      rotation={finalRotation}
-      scale={[finalScale[0] * bt.widthMul, finalScale[1] * bt.heightMul, finalScale[2] * bt.widthMul]}
-      onClick={handleClick}
-    >
-      <primitive object={cloned} />
-
-      {/* 脚下指示圈 —— 跟 procedural 版同款, 选中态加粗 */}
-      <mesh position={[0, 0.001, 0]} rotation={[-PI / 2, 0, 0]}>
-        <ringGeometry args={selected ? [0.18, 0.24, 32] : [0.18, 0.21, 32]} />
-        <meshBasicMaterial
-          color={selected ? '#c4b5fd' : '#a78bfa'}
-          transparent
-          opacity={selected ? 0.85 : 0.4}
-          side={THREE.DoubleSide}
-        />
-      </mesh>
-      <Billboard text={actor.label} position={[0, 1.95, 0]} scale={labelScale} />
-    </group>
-  );
-});
-
-/** 文字浮标 —— 永远朝向相机. scale ≤ 0 表示隐藏(标签设置里的开关/字号都走它). */
-function Billboard({ text, position, scale = 1 }: { text: string; position: [number, number, number]; scale?: number }) {
-  const texture = useMemo(() => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 64;
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = 'rgba(0,0,0,0)';
-    ctx.fillRect(0, 0, 256, 64);
-    ctx.fillStyle = '#f0f0f0';
-    ctx.font = '600 28px Inter, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, 128, 32);
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.needsUpdate = true;
-    return tex;
-  }, [text]);
-  if (scale <= 0) return null;
-  return (
-    <sprite position={position} scale={[0.45 * scale, 0.11 * scale, 1]}>
-      <spriteMaterial map={texture} transparent depthTest={false} />
-    </sprite>
-  );
-}
 
 /** 场景里的相机标记物 —— 相机外形,可点选,可 TransformControls 拖.
  *  所有机位常显(参考:主视口是自由编辑视角);活跃机位紫色、其余琥珀色. */
@@ -880,7 +194,8 @@ const CameraMarker = forwardRef<THREE.Group, {
     if (!gRef.current) return;
     const target = new THREE.Vector3(...cam.lookAt);
     gRef.current.lookAt(target);
-  }, [cam.lookAt]);
+    if (cam.roll) gRef.current.rotateZ(-cam.roll);
+  }, [cam.lookAt, cam.position, cam.roll]);
 
   // 视锥参考线:原点 → lookAt 距离处按 fov/aspect 张开的取景框 4 角 + 框线。
   // group 已经 lookAt 对准目标(本地 +Z 朝向 lookAt),在本地系里画即可。
@@ -955,11 +270,7 @@ const CameraMarker = forwardRef<THREE.Group, {
   );
 });
 
-/** 把 base64 快照上传成 /uploads URL。base64 直接进节点数据会撑爆
- *  localStorage 配额(持久化整体写入失败,连活跃项目 id 都存不下来 →
- *  刷新后跳项目)和后端画布保存(构图预览刷新即丢)。节点数据里只放 URL;
- *  上传失败返回 null,调用方保留 base64 兜底(会话内可见,落盘前由
- *  store 的 strip 剥离)。 */
+/** Only durable URLs are committed to the canvas. */
 async function uploadSnapshotDataUrl(dataUrl: string, filename: string): Promise<string | null> {
   try {
     if (!dataUrl.startsWith('data:')) return dataUrl; // 已经是 URL,原样返回
@@ -984,12 +295,9 @@ function ReferenceLayerPlane({ layer }: { layer: ReferenceLayer }) {
     return tex;
   }, [layer.image]);
   useEffect(() => () => { texture.dispose(); }, [texture]);
-  const long = 10;
-  const ar = layer.width > 0 && layer.height > 0 ? layer.width / layer.height : 16 / 9;
-  const w = ar >= 1 ? long : long * ar;
-  const h = ar >= 1 ? long / ar : long;
+  const { w, h } = stagePlaneSize(layer.width, layer.height);
   return (
-    <mesh rotation={[-PI / 2, 0, 0]} position={[0, 0.004, 0]} raycast={() => null}>
+    <mesh name="stage-helper-reference" rotation={[-PI / 2, 0, 0]} position={[0, 0.004, 0]} raycast={() => null}>
       <planeGeometry args={[w, h]} />
       <meshBasicMaterial map={texture} transparent opacity={0.55} depthWrite={false} />
     </mesh>
@@ -1071,9 +379,11 @@ function CaptureBridge({
   useEffect(() => {
     const tempCam = new THREE.PerspectiveCamera();
     singleRef.current = () => {
-      gl.render(scene, camera);
       try {
-        return gl.domElement.toDataURL('image/png');
+        return withoutStageHelpers(scene, () => {
+          gl.render(scene, camera);
+          return gl.domElement.toDataURL('image/png');
+        });
       } catch (err) {
         console.error('[DirectorStage] capture failed', err);
         return null;
@@ -1087,16 +397,6 @@ function CaptureBridge({
       const prevSize = new THREE.Vector2();
       gl.getSize(prevSize);
       const prevPixelRatio = gl.getPixelRatio();
-      // 机位视角出图时隐藏所有机位标记 —— 临时相机就在自己标记盒的中心,
-      // 不隐藏的话整张图都是盒子内壁(全黑);其他机位的标记/参考线也不该
-      // 出现在成片里。
-      const hiddenMarkers: THREE.Object3D[] = [];
-      scene.traverse((o) => {
-        if (o.name && o.name.startsWith('stage-camera-') && o.visible) {
-          o.visible = false;
-          hiddenMarkers.push(o);
-        }
-      });
       try {
         // updateStyle=false:只换 drawing buffer,CSS 尺寸不变 → 布局不动。
         gl.setPixelRatio(1);
@@ -1111,13 +411,14 @@ function CaptureBridge({
         tempCam.far = 200;
         tempCam.updateProjectionMatrix();
         tempCam.updateMatrixWorld();
-        gl.render(scene, tempCam);
-        return gl.domElement.toDataURL('image/png');
+        return withoutStageHelpers(scene, () => {
+          gl.render(scene, tempCam);
+          return gl.domElement.toDataURL('image/png');
+        });
       } catch (err) {
         console.error('[DirectorStage] spec capture failed for', cam.id, err);
         return null;
       } finally {
-        hiddenMarkers.forEach((o) => { o.visible = true; });
         gl.setPixelRatio(prevPixelRatio);
         gl.setSize(prevSize.x, prevSize.y, false);
         // 立刻把主视口画回来,下一次 paint 不会闪机位画面。
@@ -1148,7 +449,10 @@ export function DirectorStageOverlay() {
   const nodeId = useStore((s) => s.directorStageNodeId);
   const close = useStore((s) => s.closeDirectorStage);
   const nodes = useStore((s) => s.nodes);
-  const updateNodeData = useStore((s) => s.updateNodeData);
+  const readOnly = useActiveProjectReadOnly();
+  const commitStage = useStore(s=>s.commitDirectorStage);
+  const original = useRef(nodes.find(n=>n.id===nodeId)?.data);
+  const project = useRef(useStore.getState().activeBackendProjectId);
   const language = useStore((s) => s.language);
 
   const node = useMemo(() => nodes.find((n) => n.id === nodeId), [nodes, nodeId]);
@@ -1156,7 +460,7 @@ export function DirectorStageOverlay() {
 
   // 演员状态.
   const [actors, setActors] = useState<ActorTransform[]>(() => {
-    if (data.characters && data.characters.length > 0) return data.characters as ActorTransform[];
+    if (Array.isArray(data.characters)) return data.characters as ActorTransform[];
     return [DEFAULT_ACTOR];
   });
 
@@ -1166,7 +470,7 @@ export function DirectorStageOverlay() {
     return [DEFAULT_CAMERA];
   });
   const [activeCameraId, setActiveCameraId] = useState<string>(
-    () => data.activeCameraId ?? cameras[0]?.id ?? 'cam-1',
+    () => cameras.find(c=>c.id===data.activeCameraId)?.id ?? cameras[0].id,
   );
 
   // 道具状态（持久化字段 data.props 之前只是类型占位，这里正式接通）.
@@ -1223,44 +527,18 @@ export function DirectorStageOverlay() {
   const [confirmStage, setConfirmStage] = useState<'idle' | 'armed' | 'capturing'>('idle');
   const armedTimerRef = useRef<number | null>(null);
 
-  // GLB 资产探测 —— 启动时 HEAD 一下 public/mannequins/*.glb, 命中的体型
-  // 走 SkinnedMannequin (真模型), 没命中的回落 procedural 版.
-  //
-  // 坑:Vite dev server 在 public/ 找不到文件时, **不返回 404, 而是返回
-  // index.html (SPA fallback)**, status 也是 200. 单看 r.ok 会误判.
-  // 修正:同时检查 content-type 不是 text/html, 再 GET 头 4 字节判 glTF
-  // magic ("glTF" = 0x676c5446). 双保险.
-  const [glbAvailable, setGlbAvailable] = useState<Record<string, boolean>>({});
-  useEffect(() => {
-    if (!USE_SKINNED_GLB) return; // GLB 素体停用时连探测都省了.
-    const urls = Array.from(new Set(Object.values(BODY_TYPES).map((b) => b.glbUrl).filter(Boolean)));
-    let cancelled = false;
-    Promise.all(urls.map(async (url) => {
-      try {
-        // 1) HEAD —— 看 status + content-type.
-        const head = await fetch(url, { method: 'HEAD' });
-        if (!head.ok) return [url, false] as const;
-        const ct = (head.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('text/html')) return [url, false] as const;
-        // 2) GET 前 8 字节验 GLB magic. GLB 文件以 ASCII "glTF" 起头.
-        const probe = await fetch(url, { headers: { Range: 'bytes=0-7' } });
-        if (!probe.ok && probe.status !== 206) return [url, false] as const;
-        const buf = await probe.arrayBuffer();
-        const view = new DataView(buf);
-        // 0x676C5446 = ASCII "glTF" (big-endian read).
-        const isGLB = buf.byteLength >= 4 && view.getUint32(0, false) === 0x676C5446;
-        return [url, isGLB] as const;
-      } catch {
-        return [url, false] as const;
-      }
-    })).then((results) => {
-      if (cancelled) return;
-      const next: Record<string, boolean> = {};
-      for (const [url, ok] of results) next[url] = ok;
-      setGlbAvailable(next);
-    });
-    return () => { cancelled = true; };
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [modelFailed, setModelFailed] = useState(false);
+  const [timeline, setTimeline] = useState(() => actors.some(a=>a.motion));
+  const clock = useRef<StageClock>({seconds:frameTime(data.playhead ?? 0), playing:false});
+  const frames = useRef(new Set<() => void>());
+  const freeze = useCallback(() => {
+    clock.current = {playing:false, seconds:frameTime(clock.current.seconds)};
+    for (const draw of frames.current) draw();
+    return clock.current.seconds;
   }, []);
+  const unavailable = useCallback(() => setModelFailed(true), []);
+  useEffect(() => () => { if (modelFailed) useGLTF.clear(MODEL_URL); }, [modelFailed]);
 
   // refs
   const cameraControlsRef = useRef<any>(null);
@@ -1271,9 +549,6 @@ export function DirectorStageOverlay() {
 
   const [capturing, setCapturing] = useState(false);
 
-  // 派生节点 / 连线需要 store 的写口.
-  const addNode = useStore((s) => s.addNode);
-  const onConnect = useStore((s) => s.onConnect);
 
   const activeCamera = useMemo(() => cameras.find((c) => c.id === activeCameraId) ?? cameras[0], [cameras, activeCameraId]);
   const selectedActor = selection?.kind === 'actor' ? actors.find((a) => a.id === selection.id) : null;
@@ -1374,7 +649,6 @@ export function DirectorStageOverlay() {
 
   const removeActor = useCallback((id: string) => {
     setActors((prev) => {
-      if (prev.length <= 1) return prev;
       return prev.filter((a) => a.id !== id);
     });
     setSelection((cur) => (cur?.kind === 'actor' && cur.id === id ? null : cur));
@@ -1432,6 +706,7 @@ export function DirectorStageOverlay() {
     if (!preset) return;
     setActors((prev) => prev.map((a) => a.id === actorId ? {
       ...a,
+      motion: undefined, manualPose: undefined,
       pose: { ...DEFAULT_POSE, ...preset },
     } : a));
   }, []);
@@ -1445,15 +720,11 @@ export function DirectorStageOverlay() {
     const tgt = new THREE.Vector3();
     cc.getPosition(pos);
     cc.getTarget(tgt);
-    // 同步抓一张当前主视口的快照,替换这个机位旧的 previewImage.
-    // captureRef 在 r3f 内部 (CaptureBridge) 已经把 toDataURL 装好,
-    // 在这里同步调一次就行.
-    const preview = captureRef.current?.() ?? undefined;
     setCameras((prev) => prev.map((c) => c.id === cameraId ? {
       ...c,
       position: [pos.x, pos.y, pos.z],
       lookAt: [tgt.x, tgt.y, tgt.z],
-      previewImage: preview || c.previewImage,
+      fov: cc.camera.fov ?? c.fov,
     } : c));
     setPresetFlash({ camId: cameraId });
     setTimeout(() => setPresetFlash(null), 1200);
@@ -1467,6 +738,9 @@ export function DirectorStageOverlay() {
     const cam = cameras.find((c) => c.id === id);
     const cc = cameraControlsRef.current;
     if (cam && cc) {
+      cc.camera.fov = cam.fov;
+      cc.camera.updateProjectionMatrix();
+      setMainFov(cam.fov);
       cc.setLookAt(
         cam.position[0], cam.position[1], cam.position[2],
         cam.lookAt[0], cam.lookAt[1], cam.lookAt[2],
@@ -1484,20 +758,17 @@ export function DirectorStageOverlay() {
     cc.getTarget(tgt);
     const nextIndex = cameras.length + 1;
     const id = `cam-${Date.now()}`;
-    // 新建机位时也抓一张预览, 跟 applyViewToCamera 一致.
-    const preview = captureRef.current?.() ?? undefined;
     const cam: CameraSpec = {
       id,
       label: `机位${nextIndex}`,
       position: [pos.x, pos.y, pos.z],
       lookAt: [tgt.x, tgt.y, tgt.z],
-      fov: 50,
-      aspect: '16:9',
-      previewImage: preview,
+      fov: cc.camera.fov ?? 50,
+      aspect: activeCamera?.aspect ?? '16:9',
     };
     setCameras((prev) => [...prev, cam]);
     setActiveCameraId(id);
-  }, [cameras]);
+  }, [cameras, activeCamera]);
 
   /** 机位预设(资产库·机位页签):按演员质心 + 球面参数摆一台新机位并切过去。 */
   const addCameraFromPreset = useCallback((presetId: string) => {
@@ -1506,18 +777,23 @@ export function DirectorStageOverlay() {
     // 焦点 = 演员质心(x/z 平均),没有演员就取原点。
     let fx = 0;
     let fz = 0;
-    if (actors.length > 0) {
-      for (const a of actors) { fx += a.position[0]; fz += a.position[2]; }
-      fx /= actors.length;
-      fz /= actors.length;
+    const focus = selectedActor ?? (actors.length === 1 ? actors[0] : undefined);
+    const subjects = focus ? [focus] : actors;
+    for (const a of subjects) {
+      const shift = travelAt(a, clock.current.seconds);
+      fx += (a.position[0] + shift.x) / subjects.length;
+      fz += (a.position[2] + shift.z) / subjects.length;
     }
-    const targetY = def.targetY ?? 1.1;
+    const height = focus ? bodyTypeOf(focus.assetId).heightMul * (focus.scaleXYZ?.[1] ?? focus.scale) : 1;
+    const baseY = focus?.position[1] ?? 0;
+    const targetY = baseY + (def.targetY ?? 1.1) * height;
     let position: [number, number, number];
     let lookAt: [number, number, number];
     if (def.pov) {
-      // POV:站在焦点人物头部,朝 +Z(人物正面)看出去。
-      position = [fx, 1.55, fz + 0.15];
-      lookAt = [fx, 1.45, fz + 4];
+      const yaw = focus?.rotation?.[1] ?? focus?.rotationY ?? 0;
+      const eye = baseY + 1.65 * height;
+      position = [fx + 0.22*Math.sin(yaw), eye, fz + 0.22*Math.cos(yaw)];
+      lookAt = [fx + 4*Math.sin(yaw), eye - 0.1, fz + 4*Math.cos(yaw)];
     } else {
       const az = (def.az * PI) / 180;
       const el = (def.el * PI) / 180;
@@ -1541,12 +817,14 @@ export function DirectorStageOverlay() {
     setCameras((prev) => [...prev, cam]);
     // 设为活跃并飞进新机位视角(标记有贴近隐身,不会黑屏)。
     setActiveCameraId(id);
+    const view = cameraControlsRef.current?.camera;
+    if (view) { view.fov = def.fov; view.updateProjectionMatrix(); setMainFov(def.fov); }
     cameraControlsRef.current?.setLookAt(
       position[0], position[1], position[2],
       lookAt[0], lookAt[1], lookAt[2],
       true,
     );
-  }, [actors, activeCamera]);
+  }, [actors, selectedActor, activeCamera]);
 
   const removeCamera = useCallback((id: string) => {
     if (cameras.length <= 1) return;
@@ -1563,6 +841,9 @@ export function DirectorStageOverlay() {
   }, [activeCameraId]);
 
   const setActiveCameraFov = useCallback((fov: number) => {
+    const cam = cameraControlsRef.current?.camera;
+    if (cam) { cam.fov=fov; cam.updateProjectionMatrix(); }
+    setMainFov(fov);
     setCameras((prev) => prev.map((c) => c.id === activeCameraId ? { ...c, fov } : c));
   }, [activeCameraId]);
 
@@ -1574,10 +855,7 @@ export function DirectorStageOverlay() {
     const { kind, id, obj } = selection;
     if (kind === 'actor') {
       setActors((prev) => prev.map((a) => a.id === id ? {
-        ...a,
-        position: [obj.position.x, obj.position.y, obj.position.z],
-        rotationY: obj.rotation.y,
-        scale: obj.scale.x,
+        ...a, ...readTransform(obj),
       } : a));
     } else if (kind === 'camera') {
       // 相机标记物只调位置 (lookAt 通过 "应用视图到机位" 单独流程更新).
@@ -1587,12 +865,7 @@ export function DirectorStageOverlay() {
       } : c));
     } else if (kind === 'prop') {
       setStageProps((prev) => prev.map((p) => p.id === id ? {
-        ...p,
-        position: [obj.position.x, obj.position.y, obj.position.z],
-        rotationY: obj.rotation.y,
-        rotation: [obj.rotation.x, obj.rotation.y, obj.rotation.z],
-        scale: obj.scale.x,
-        scaleXYZ: [obj.scale.x, obj.scale.y, obj.scale.z],
+        ...p, ...readTransform(obj),
       } : p));
     }
   }, [selection]);
@@ -1604,11 +877,12 @@ export function DirectorStageOverlay() {
     const onDraggingChanged = (e: { value: boolean }) => {
       const cc = cameraControlsRef.current;
       if (cc) cc.enabled = !e.value;
+      if (e.value && selection.kind === 'actor' && clock.current.playing) freeze();
       if (!e.value) persistSelectedTransform();
     };
     tc.addEventListener('dragging-changed', onDraggingChanged);
     return () => tc.removeEventListener('dragging-changed', onDraggingChanged);
-  }, [selection, persistSelectedTransform]);
+  }, [selection, persistSelectedTransform, freeze]);
 
   /** ====== View restoration / reset ====== */
 
@@ -1633,71 +907,35 @@ export function DirectorStageOverlay() {
     );
   }, []);
 
-  /** ====== 舞台编辑撤销 / 重做 ======
-   *  快照 = { 演员, 道具, 机位, 活跃机位 }。状态变化 350ms 防抖入栈
-   *  (滑杆连续拖动合并成一步),undo/redo 应用时跳过入栈。 */
-  type StageSnapshot = {
-    actors: ActorTransform[];
-    stageProps: PropTransform[];
-    cameras: CameraSpec[];
-    activeCameraId: string;
-  };
-  const historyRef = useRef<{ past: StageSnapshot[]; future: StageSnapshot[] }>({ past: [], future: [] });
-  const presentRef = useRef<StageSnapshot | null>(null);
-  const applyingHistoryRef = useRef(false);
-  const [historyVersion, setHistoryVersion] = useState(0);
+  const sceneState = useMemo(() => ({actors, stageProps, cameras, activeCameraId, stageSettings, refLayer}),
+    [actors, stageProps, cameras, activeCameraId, stageSettings, refLayer]);
+  const [history] = useState(()=>new DirectorHistory(sceneState));
+  const [, refreshHistory] = useState(0);
+  React.useLayoutEffect(() => {
+    if (history.record(sceneState)) refreshHistory(v=>v+1);
+  }, [history, sceneState]);
 
-  useEffect(() => {
-    if (!nodeId) return;
-    const cur: StageSnapshot = { actors, stageProps, cameras, activeCameraId };
-    if (applyingHistoryRef.current) {
-      applyingHistoryRef.current = false;
-      presentRef.current = cur;
-      return;
-    }
-    const t = window.setTimeout(() => {
-      if (presentRef.current) {
-        historyRef.current.past.push(presentRef.current);
-        if (historyRef.current.past.length > 50) historyRef.current.past.shift();
-        historyRef.current.future = [];
-      }
-      presentRef.current = cur;
-      setHistoryVersion((v) => v + 1);
-    }, 350);
-    return () => window.clearTimeout(t);
-  }, [nodeId, actors, stageProps, cameras, activeCameraId]);
-
-  const applySnapshot = useCallback((snap: StageSnapshot) => {
-    applyingHistoryRef.current = true;
+  const applySnapshot = useCallback((snap: typeof sceneState | undefined) => {
+    if (!snap) return;
+    setStageSettings(snap.stageSettings);
+    setRefLayer(snap.refLayer);
     setActors(snap.actors);
     setStageProps(snap.stageProps);
     setCameras(snap.cameras);
     setActiveCameraId(snap.activeCameraId);
-    setSelection(null); // 快照里可能没有当前选中的实体,直接清选
-    setHistoryVersion((v) => v + 1);
+    setSelection(null);
+    setConfirmStage('idle');
+    const camera = snap.cameras.find(c=>c.id===snap.activeCameraId);
+    const view = cameraControlsRef.current?.camera;
+    if (view && camera) {
+      view.fov = camera.fov;
+      view.updateProjectionMatrix();
+      setMainFov(camera.fov);
+    }
   }, []);
-
-  const undoStage = useCallback(() => {
-    const h = historyRef.current;
-    const prev = h.past.pop();
-    if (!prev || !presentRef.current) return;
-    h.future.push(presentRef.current);
-    presentRef.current = prev;
-    applySnapshot(prev);
-  }, [applySnapshot]);
-
-  const redoStage = useCallback(() => {
-    const h = historyRef.current;
-    const next = h.future.pop();
-    if (!next || !presentRef.current) return;
-    h.past.push(presentRef.current);
-    presentRef.current = next;
-    applySnapshot(next);
-  }, [applySnapshot]);
-
-  const canUndo = historyRef.current.past.length > 0;
-  const canRedo = historyRef.current.future.length > 0;
-  void historyVersion; // 只为触发重渲染刷新 canUndo/canRedo
+  const undoStage = useCallback(()=>applySnapshot(history.undo()),[applySnapshot,history]);
+  const redoStage = useCallback(()=>applySnapshot(history.redo()),[applySnapshot,history]);
+  const {canUndo,canRedo} = history;
 
   /** 俯视(T) / 正面(Y) —— 参考的视角快切。 */
   const viewTop = useCallback(() => {
@@ -1738,7 +976,7 @@ export function DirectorStageOverlay() {
     if (!nodeId) return;
     const relevant = new Set(['w', 'a', 's', 'd', 'e', 'q', 'shift']);
     const down = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
       const k = e.key.toLowerCase();
       if (relevant.has(k)) flyKeysRef.current.add(k);
     };
@@ -1755,37 +993,22 @@ export function DirectorStageOverlay() {
     };
   }, [nodeId]);
 
-  /** 关闭(取消 / X / Esc)时落一张「退出时的镜头」快照 + 环境设置。
-   *  演员/道具/机位仍然只在「确认构图」时才持久化(取消 = 放弃编辑),
-   *  但节点封面和直接拉线的输出用的就是这张退出快照。 */
-  const closeWithSnapshot = useCallback(() => {
-    if (nodeId) {
-      try {
-        const snap = captureRef.current?.();
-        const patch: Record<string, unknown> = { stageSettings, referenceLayer: refLayer };
-        if (snap) patch.editorPreview = snap;
-        updateNodeData(nodeId, patch);
-        if (snap) {
-          // 后台把封面快照换成 /uploads URL —— base64 不可持久化(会撑爆
-          // localStorage 与后端画布保存),先落 base64 保即时显示,传完替换。
-          const targetNodeId = nodeId;
-          void uploadSnapshotDataUrl(snap, `stage-${targetNodeId}-cover.png`).then((url) => {
-            if (url && url !== snap) updateNodeData(targetNodeId, { editorPreview: url });
-          });
-        }
-      } catch (err) {
-        console.warn('[DirectorStage] exit snapshot failed', err);
-      }
-    }
-    close();
-  }, [nodeId, stageSettings, refLayer, updateNodeData, close]);
+  const discardChanges = useCallback(() => {
+    if (!capturing && !saving.current) close();
+  }, [capturing, close]);
 
   /** AI识图弹窗「生成站位参考」:把上传图设为站位参考层;覆盖模式额外
    *  重置演员/道具/机位/环境到初始态(参考弹窗里两个单选的语义)。 */
+  const recognition = useRef<AbortController | null>(null);
+  useEffect(() => () => recognition.current?.abort(), []);
   const applyReferenceLayer = useCallback((p: { image: string; width: number; height: number; overwrite: boolean; recognize?: boolean }) => {
     const ts = Date.now();
+    recognition.current?.abort();
+    const controller = new AbortController();
+    recognition.current = controller;
+    setRecognizing(Boolean(p.recognize));
     setRefLayer({ image: p.image, width: p.width, height: p.height, timestamp: ts });
-    if (p.overwrite) {
+    if (p.overwrite && !p.recognize) {
       setActors([{ ...DEFAULT_ACTOR }]);
       setStageProps([]);
       setCameras([DEFAULT_CAMERA]);
@@ -1801,7 +1024,9 @@ export function DirectorStageOverlay() {
       return url;
     });
     if (p.recognize) {
-      void uploaded.then((url) => runBlockingRecognition(url ?? p.image, p.width, p.height, p.overwrite));
+      void uploaded.then(url => {
+        if (!controller.signal.aborted) void runBlockingRecognition(url ?? p.image, p.width, p.height, p.overwrite, controller.signal);
+      });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1818,11 +1043,12 @@ export function DirectorStageOverlay() {
 
   /** 图片 → 视觉模型识别人物站位/道具 → 摆上舞台。
    *  overwrite=true 时替换现有演员/道具;false(插入)时追加。
-   *  放置走 setActors/setStageProps —— 350ms 防抖历史自动入栈,可 undo。 */
-  const runBlockingRecognition = useCallback(async (image: string, imgW: number, imgH: number, overwrite: boolean) => {
+   *  放置走 setActors/setStageProps —— 编辑历史自动入栈,可 undo。 */
+  const runBlockingRecognition = useCallback(async (image: string, imgW: number, imgH: number, overwrite: boolean, signal: AbortSignal) => {
     const isZh = useStore.getState().language === 'zh';
     const model = pickVisionModel(useStore.getState().backendModels);
     if (!model) {
+      setRecognizing(false);
       flashNote(isZh ? '没有可用的视觉模型(需要支持看图的文本模型,如 qwen3.7-plus)' : 'No vision-capable text model configured');
       return;
     }
@@ -1833,7 +1059,7 @@ export function DirectorStageOverlay() {
         prompt: buildBlockingPrompt(imgW, imgH),
         project_id: useStore.getState().activeBackendProjectId ?? undefined,
         image_urls: [image],
-      });
+      }, signal);
       if (!resp.ok) {
         let msg = isZh ? '识别请求失败' : 'Recognition request failed';
         try { const j = await resp.json(); if (j?.error) msg = String(j.error); } catch { /* non-JSON */ }
@@ -1849,8 +1075,7 @@ export function DirectorStageOverlay() {
       let finalText = '';
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        buffer = (buffer + (done ? decoder.decode() + '\n\n' : decoder.decode(value, {stream:true}))).replace(/\r\n/g, '\n');
         let sep = buffer.indexOf('\n\n');
         while (sep >= 0) {
           const frame = buffer.slice(0, sep);
@@ -1864,8 +1089,10 @@ export function DirectorStageOverlay() {
           else if (evt.type === 'done') finalText = evt.content || accum;
           else if (evt.type === 'error') { flashNote(evt.message || (isZh ? '识别失败' : 'Recognition failed')); return; }
         }
+        if (done) break;
       }
-      const plan = parseBlockingPlan(finalText || accum);
+      if (signal.aborted) return;
+      const plan = parseBlockingPlan(finalText || accum, imgW, imgH);
       if (!plan) {
         flashNote(isZh ? '未能从画面中识别出人物/道具' : 'Nothing recognizable in the image');
         return;
@@ -1888,7 +1115,8 @@ export function DirectorStageOverlay() {
         scale: p.scale,
       }));
       if (overwrite) {
-        if (newActors.length > 0) setActors(newActors);
+        setSelection(null);
+        setActors(newActors);
         setStageProps(newProps);
       } else {
         setActors((prev) => [...prev, ...newActors]);
@@ -1898,9 +1126,9 @@ export function DirectorStageOverlay() {
         ? `已按画面摆放:${newActors.length} 个人物、${newProps.length} 个道具(可拖动微调)`
         : `Placed ${newActors.length} actors and ${newProps.length} props from the image`);
     } catch (err) {
-      flashNote(err instanceof Error ? err.message : (useStore.getState().language === 'zh' ? '识别失败' : 'Recognition failed'));
+      if (!signal.aborted) flashNote(err instanceof Error ? err.message : (useStore.getState().language === 'zh' ? '识别失败' : 'Recognition failed'));
     } finally {
-      setRecognizing(false);
+      if (!signal.aborted) setRecognizing(false);
     }
   }, [flashNote]);
 
@@ -1911,11 +1139,12 @@ export function DirectorStageOverlay() {
   const [livePreview, setLivePreview] = useState<string | null>(null);
   useEffect(() => {
     if (!previewCam || capturing) return;
+    let lastTime = -1;
     let cancelled = false;
     const tick = () => {
-      if (cancelled) return;
+      if (cancelled || document.hidden || lastTime === clock.current.seconds) return;
       const img = specCaptureRef.current?.(previewCam, { longSide: 384 });
-      if (img) setLivePreview(img);
+      if (img) { lastTime = clock.current.seconds; setLivePreview(img); }
     };
     // 等 Canvas 首帧再抓第一张,之后定时刷新。
     const t0 = window.setTimeout(tick, 80);
@@ -1925,7 +1154,7 @@ export function DirectorStageOverlay() {
       window.clearTimeout(t0);
       window.clearInterval(iv);
     };
-  }, [previewCam, capturing, stageSettings]);
+  }, [previewCam, capturing, sceneState, clips, modelFailed]);
 
   useEffect(() => {
     if (!nodeId) return;
@@ -1951,6 +1180,7 @@ export function DirectorStageOverlay() {
    *  一次才真正派生节点。30 秒不操作自动 disarm,避免视角变了还按旧 armed
    *  状态出图。 */
   const armConfirm = useCallback(() => {
+    freeze();
     // 把当前视图应用到活跃机位.
     const cc = cameraControlsRef.current;
     if (cc) {
@@ -1961,18 +1191,29 @@ export function DirectorStageOverlay() {
       setCameras((prev) => prev.map((c) => c.id === activeCameraId ? {
         ...c,
         position: [pos.x, pos.y, pos.z],
+        fov: cc.camera.fov ?? c.fov,
         lookAt: [tgt.x, tgt.y, tgt.z],
       } : c));
     }
     setConfirmStage('armed');
     if (armedTimerRef.current) window.clearTimeout(armedTimerRef.current);
     armedTimerRef.current = window.setTimeout(() => setConfirmStage('idle'), 30_000);
-  }, [activeCameraId]);
+  }, [activeCameraId, freeze]);
 
   /** 第二次点确认:逐机位渲染 + 派生 compositionPreviewNode + 自动连线
    *  + 关 overlay. */
-  const finalizeConfirm = useCallback(async () => {
-    if (!nodeId || !node) return;
+  const saving = useRef(false);
+  const finalizeConfirm = useCallback(async (draft = false) => {
+    if (!nodeId || !node || saving.current || recognizing || readOnly) return;
+    if (actors.length && !modelFailed && frames.current.size < actors.length) {
+      flashNote(language==='zh'?'角色模型加载中，请稍后再试。':'Waiting for actor models.');
+      return;
+    }
+    if (!draft && modelFailed && actors.some(a=>a.motion)) {
+      flashNote(language==='zh'?'动作模型不可用，请保存草稿后重试。':'Motion unavailable. Save a draft and retry.');
+      return;
+    }
+    saving.current = true;
     if (armedTimerRef.current) {
       window.clearTimeout(armedTimerRef.current);
       armedTimerRef.current = null;
@@ -1980,82 +1221,58 @@ export function DirectorStageOverlay() {
     setConfirmStage('capturing');
     setCapturing(true);
     try {
-      // 用当前主视图作为导演台节点的"封面"截图.
-      let editorPreview: string | undefined;
+      if (!draft && cameras.some(c => !isCameraStateHealthy(c.position,c.lookAt))) {
+        flashNote(language==='zh'?'存在无效机位，请重新应用视角。':'Invalid camera. Apply the view again.');
+        return;
+      }
+      const playhead = freeze();
+      // Snapshot synchronously before awaiting any uploads: every camera
+      // samples the same skeletons and editor position.
       const single = captureRef.current?.();
-      if (single) editorPreview = single;
-
-      // 逐机位渲染.
-      const captures: Record<string, string> = await (multiCaptureRef.current?.(cameras) ?? Promise.resolve({} as Record<string, string>));
-      // 快照换成 /uploads URL 再入节点数据(原因见 uploadSnapshotDataUrl):
-      // base64 会同时压垮 localStorage 持久化与后端画布保存。
-      if (editorPreview) {
-        editorPreview = (await uploadSnapshotDataUrl(editorPreview, `stage-${nodeId}-cover.png`)) ?? editorPreview;
-      }
-      for (const camId of Object.keys(captures)) {
-        const url = await uploadSnapshotDataUrl(captures[camId], `stage-${nodeId}-${camId}.png`);
-        if (url) captures[camId] = url;
-      }
-
-      const ts = Date.now();
-      const lastCaptures: Record<string, { image: string; timestamp: number }> = {};
-      for (const [camId, img] of Object.entries(captures)) {
-        lastCaptures[camId] = { image: img, timestamp: ts };
-      }
-
-      // 1) 把导演台自身刷成已构图态.
-      const patch: Partial<DirectorStageData> = {
-        status: 'done',
-        characters: actors,
-        props: stageProps,
-        cameras,
-        activeCameraId,
-        editorPreview,
-        lastCaptures,
-        stageSettings,
-        referenceLayer: refLayer,
+      if (!single) throw new Error('capture');
+      const captures = draft ? {} as Record<string,string> : await multiCaptureRef.current?.(cameras);
+      if (!captures || (!draft && cameras.some(cam => !captures[cam.id]))) throw new Error('capture');
+      const persist = async (src:string, key:string) => {
+        const saved = await uploadSnapshotDataUrl(src, 'stage-'+nodeId+'-'+key+'.png');
+        if (!saved || /^(data:|blob:)/.test(saved)) throw new Error('upload');
+        return saved;
       };
-      updateNodeData(nodeId, patch as Record<string, unknown>);
-
-      // 2) 为每个机位派生一个 compositionPreviewNode + 自动连线.
-      // X 间距 280px(导演台宽 300 + 横向留白 ~280)让 bezier 曲线舒展,
-      // 不再挤成一个短"S"。Y 间距 260px,留出标题 + meta 行 + 边距.
-      const dirX = node.position?.x ?? 0;
-      const dirY = node.position?.y ?? 0;
-      const horizontalGap = 280;
-      const verticalGap = 260;
-      const directorWidth = 300;
-      cameras.forEach((cam, idx) => {
-        const img = captures[cam.id];
-        if (!img) return;
-        const offsetY = (idx - (cameras.length - 1) / 2) * verticalGap;
-        const previewId = `comp-preview-${nodeId}-${cam.id}-${ts}`;
-        addNode({
-          id: previewId,
-          type: 'compositionPreviewNode',
-          position: { x: dirX + directorWidth + horizontalGap, y: dirY + offsetY },
-          data: {
-            directorNodeId: nodeId,
-            cameraId: cam.id,
-            cameraLabel: cam.label,
-            image: img,
-            timestamp: ts,
-            aspect: cam.aspect,
-          },
-        } as never);
-        onConnect({
-          source: nodeId,
-          sourceHandle: null,
-          target: previewId,
-          targetHandle: null,
-        } as never);
-      });
+      const editorPreview = await persist(single, 'cover');
+      const referenceLayer = refLayer && { ...refLayer, image: await persist(refLayer.image,'reference') };
+      const ts = Date.now();
+      const lastCaptures: NonNullable<DirectorStageData['lastCaptures']> = {};
+      const pending = Object.keys(captures);
+      const uploadNext = async () => {
+        while (pending.length) {
+          const id = pending.shift()!;
+          const image = await persist(captures[id],id);
+          captures[id] = image;
+          lastCaptures[id] = {image,timestamp:ts};
+        }
+      };
+      await Promise.all([uploadNext(),uploadNext()]);
+      const current = useStore.getState();
+      if (current.directorStageNodeId !== nodeId || !current.nodes.some(n=>n.id===nodeId)) return;
+      const patch: Partial<DirectorStageData> = {
+        status: draft ? 'idle' : 'done',
+        characters: actors, props: stageProps, activeCameraId, playhead,
+        // Legacy camera previews used to embed an entire PNG in each camera.
+        cameras: cameras.map(({id,label,position,lookAt,fov,aspect,roll})=>({id,label,position,lookAt,fov,aspect,roll})),
+        editorPreview, lastCaptures, lastCapture:undefined, stageSettings, referenceLayer,
+      };
+      const source = current.nodes.find(n=>n.id===nodeId)!;
+      if (current.activeBackendProjectId !== project.current || !original.current ||
+          !commitStage(nodeId, original.current, patch, compositionPreviews(source, patch))) {
+        flashNote(language==='zh'?'画布或编辑权限已变化，未覆盖其他人的修改。':'Canvas or permission changed. No changes were overwritten.');
+      }
+    } catch {
+      flashNote(language==='zh'?'截图或上传未完成，已保留编辑，请重试。':'Capture or upload failed. Your edits are still here.');
     } finally {
+      saving.current=false;
       setCapturing(false);
       setConfirmStage('idle');
-      close();
     }
-  }, [nodeId, node, updateNodeData, close, activeCameraId, actors, stageProps, cameras, stageSettings, refLayer, addNode, onConnect]);
+  }, [nodeId, node, recognizing, modelFailed, freeze, language, flashNote, commitStage, readOnly, activeCameraId, actors, stageProps, cameras, stageSettings, refLayer]);
 
   /** "确认构图"按钮统一入口:按当前阶段路由. */
   const onConfirm = useCallback(() => {
@@ -2067,14 +1284,10 @@ export function DirectorStageOverlay() {
     }
   }, [capturing, confirmStage, armConfirm, finalizeConfirm]);
 
-  /** 关 overlay 时清理 armed 定时器,避免下次开 overlay 还在 armed. */
-  useEffect(() => {
-    if (!nodeId && armedTimerRef.current) {
-      window.clearTimeout(armedTimerRef.current);
-      armedTimerRef.current = null;
-      setConfirmStage('idle');
-    }
-  }, [nodeId]);
+  useEffect(() => () => {
+    if (armedTimerRef.current) clearTimeout(armedTimerRef.current);
+    if (noteTimerRef.current) clearTimeout(noteTimerRef.current);
+  }, []);
 
   /** ====== Keyboard ====== */
 
@@ -2085,6 +1298,15 @@ export function DirectorStageOverlay() {
     // F 聚焦、方向键转向、[ ] 焦距、0 回原点、C 应用机位、Del/⌫ 删除、Esc。
     // W/E/S 不再切换 Gizmo 模式(与移动键冲突),模式走底部按钮。
     const onKey = (e: KeyboardEvent) => {
+      if (saving.current) return;
+      if (aiVisionOpen || helpOpen || envPopover) {
+        if (e.key === 'Escape') {
+          setAiVisionOpen(false);
+          setHelpOpen(false);
+          setEnvPopover(null);
+        }
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const k = e.key.toLowerCase();
       // Ctrl/⌘ 组合只处理撤销重做,其余(复制/刷新等)放行浏览器默认 ——
@@ -2102,7 +1324,8 @@ export function DirectorStageOverlay() {
       }
       if (k === 'escape') {
         if (selection) onDeselect();
-        else closeWithSnapshot();
+        else if (confirmStage === 'armed') setConfirmStage('idle');
+        else discardChanges();
         return;
       }
       if (k === 'c') { applyViewToCamera(activeCameraId); return; }
@@ -2139,7 +1362,7 @@ export function DirectorStageOverlay() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [nodeId, selection, closeWithSnapshot, onDeselect, applyViewToCamera, activeCameraId, focusSelection, resetView, adjustFov, removeActor, removeCamera, removeProp, undoStage, redoStage, viewTop, viewFront]);
+  }, [nodeId, aiVisionOpen, helpOpen, envPopover, confirmStage, selection, discardChanges, onDeselect, applyViewToCamera, activeCameraId, focusSelection, resetView, adjustFov, removeActor, removeCamera, removeProp, undoStage, redoStage, viewTop, viewFront]);
 
   if (!nodeId || !node) return null;
 
@@ -2149,11 +1372,17 @@ export function DirectorStageOverlay() {
   const groundFade = 1 - stageSettings.groundOpacity;
 
   return createPortal(
-    <div className="fixed inset-0 z-[100] flex flex-col bg-[#050507]">
+    <div className="fixed inset-0 z-[100] flex flex-col bg-[#050507] text-white" aria-busy={capturing}>
+      {capturing && <div className="absolute inset-0 z-[200] grid cursor-wait place-items-center bg-black/30" role="status">
+        <span className="rounded-lg bg-black/80 px-4 py-3 text-sm">{language==='zh'?'正在保存舞台…':'Saving stage…'}</span>
+      </div>}
+      {modelFailed && <span role="status" className="absolute inset-x-0 top-14 z-20 mx-auto w-fit rounded bg-amber-950/90 px-3 py-1 text-xs text-amber-100">
+        {language==='zh'?'模型加载失败，正在使用静态素体':'Model unavailable. Static fallback active.'}
+      </span>}
       {/* 3D 视口 —— 全面屏(参考):没有顶部栏,提示条 / 关闭按钮浮在视口上。 */}
-      <div className="relative flex-1">
+      <div className="relative min-h-0 flex-1 overflow-hidden">
         {/* 顶部中央:快捷键提示胶囊条(浮动) */}
-        <div className="pointer-events-none absolute left-1/2 top-3 z-20 hidden -translate-x-1/2 items-center gap-3 rounded-lg border border-white/10 bg-black/65 px-3.5 py-1.5 text-[12px] text-white/60 backdrop-blur-md md:flex">
+        <div className="pointer-events-none absolute right-[70px] top-3 z-20 hidden items-center gap-3 rounded-lg border border-white/10 bg-black/65 px-3.5 py-1.5 text-[12px] text-white/60 backdrop-blur-md min-[1380px]:flex">
           <Hint k={language === 'zh' ? '左键' : 'LMB'} v={language === 'zh' ? '选中' : 'Select'} />
           <Hint k={language === 'zh' ? '右键 / 中键拖拽' : 'RMB/MMB drag'} v={language === 'zh' ? '环视' : 'Orbit'} />
           <Hint k="WASD" v={language === 'zh' ? '移动' : 'Move'} />
@@ -2165,7 +1394,7 @@ export function DirectorStageOverlay() {
         {/* 右上:退出(浮动) */}
         <button
           type="button"
-          onClick={closeWithSnapshot}
+          onClick={discardChanges}
           className="absolute right-4 top-3 z-20 flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-black/65 text-white/60 backdrop-blur-md transition hover:border-white/25 hover:text-white"
           title="Esc"
         >
@@ -2182,6 +1411,7 @@ export function DirectorStageOverlay() {
           {/* 三点布光: key + fill + rim. 多一层填充和轮廓光,
               身体表面就有 "光面 / 阴影面 / 轮廓亮边" 三档,
               即便是平滑 capsule 也能看出体感, 不靠几何凸起去伪造肌肉. */}
+          <color attach="background" args={[stageSettings.skyColor]} />
           <ambientLight intensity={0.35} />
           {/* Key light —— 右上前主光 */}
           <directionalLight
@@ -2213,11 +1443,11 @@ export function DirectorStageOverlay() {
                 infiniteGrid
               />
               {/* 参考同款的全场轴线：X 红 / Z 蓝，贴地细条，低饱和不抢戏。 */}
-              <mesh position={[0, 0.0015, 0]}>
+              <mesh name="stage-helper-axis" position={[0, 0.0015, 0]}>
                 <boxGeometry args={[40, 0.002, 0.02]} />
                 <meshBasicMaterial color={mixHex('#a03c44', stageSettings.skyColor, groundFade)} />
               </mesh>
-              <mesh position={[0, 0.0015, 0]}>
+              <mesh name="stage-helper-axis" position={[0, 0.0015, 0]}>
                 <boxGeometry args={[0.02, 0.002, 40]} />
                 <meshBasicMaterial color={mixHex('#3c55a0', stageSettings.skyColor, groundFade)} />
               </mesh>
@@ -2227,31 +1457,12 @@ export function DirectorStageOverlay() {
                 方向不喧宾夺主. */}
             {/* AI识图的站位参考层(半透明铺地) */}
             {refLayer ? <ReferenceLayerPlane layer={refLayer} /> : null}
-            {selection ? <axesHelper args={[0.5]} /> : null}
-            {actors.map((a) => {
-              const url = bodyTypeOf(a.assetId).glbUrl;
-              const haveGLB = USE_SKINNED_GLB && url ? glbAvailable[url] === true : false;
-              const isSelected = selection?.kind === 'actor' && selection.id === a.id;
-              const procedural = (
-                <Mannequin
-                  key={a.id}
-                  actor={a}
-                  selected={isSelected}
-                  onSelect={onSelectActor}
-                  labelScale={labelScale}
-                />
-              );
-              return haveGLB ? (
-                <GLBErrorBoundary key={a.id} fallback={procedural}>
-                  <SkinnedMannequin
-                    actor={a}
-                    selected={isSelected}
-                    onSelect={onSelectActor}
-                    labelScale={labelScale}
-                  />
-                </GLBErrorBoundary>
-              ) : procedural;
-            })}
+            {selection ? <axesHelper name="stage-helper-axis" args={[0.5]} /> : null}
+            <StagePlayback clock={clock} />
+            {actors.map(a=><DirectorActor key={a.id} actor={a}
+              selected={selection?.kind === 'actor' && selection.id === a.id}
+              onSelect={onSelectActor} labelScale={labelScale} clock={clock}
+              frames={frames} onClips={setClips} onFail={unavailable} />)}
             {stageProps.map((p) => (
               <PropMesh
                 key={p.id}
@@ -2273,6 +1484,7 @@ export function DirectorStageOverlay() {
             ))}
             {selection ? (
               <TransformControls
+                name="stage-helper-gizmo"
                 ref={transformControlsRef}
                 object={selection.obj}
                 mode={selection.kind === 'camera' ? 'translate' : mode}
@@ -2283,7 +1495,8 @@ export function DirectorStageOverlay() {
               />
             ) : null}
           </Suspense>
-          <CameraControls ref={cameraControlsRef} makeDefault />
+          <CameraControls ref={cameraControlsRef} makeDefault
+            onControlStart={()=>{ if (confirmStage === 'armed') setConfirmStage('idle'); }} />
           <FlyBridge keysRef={flyKeysRef} controlsRef={cameraControlsRef} />
           <SceneBridge sceneRef={sceneRootRef} />
           <CaptureBridge
@@ -2322,6 +1535,7 @@ export function DirectorStageOverlay() {
             </button>
             <button
               type="button"
+              disabled={readOnly || recognizing}
               onClick={() => setAiVisionOpen(true)}
               className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-[11.5px] backdrop-blur-md transition ${
                 aiVisionOpen
@@ -2365,7 +1579,7 @@ export function DirectorStageOverlay() {
                     else if (selection.kind === 'camera') removeCamera(selection.id);
                     else if (selection.kind === 'prop') removeProp(selection.id);
                   }}
-                  disabled={selection.kind === 'actor' ? actors.length <= 1 : selection.kind === 'camera' ? cameras.length <= 1 : false}
+                  disabled={selection.kind === 'camera' ? cameras.length <= 1 : false}
                   className="flex items-center gap-1.5 rounded-md border border-rose-400/30 bg-rose-500/[0.08] px-2.5 py-1.5 text-[11.5px] text-rose-200 backdrop-blur-md transition hover:border-rose-400/60 hover:bg-rose-500/[0.18] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -2415,7 +1629,7 @@ export function DirectorStageOverlay() {
           ) : null}
         </div>
 
-        {/* 右侧:选中演员时,「属性 / 姿势」双 Tab 面板. */}
+        {/* 角色属性、手动姿势与骨骼动作共用同一面板。 */}
         {selectedActor ? (
           <ActorPanel
             actor={selectedActor}
@@ -2424,7 +1638,7 @@ export function DirectorStageOverlay() {
             onUpdatePose={(patch) => updateActorPose(selectedActor.id, patch)}
             onDuplicate={() => duplicateActor(selectedActor.id)}
             onDelete={() => removeActor(selectedActor.id)}
-            disableDelete={actors.length <= 1}
+            clips={clips} unavailable={modelFailed} showTimeline={()=>setTimeline(true)}
           />
         ) : null}
 
@@ -2455,7 +1669,7 @@ export function DirectorStageOverlay() {
         {helpOpen ? <StageHelpPanel onClose={() => setHelpOpen(false)} /> : null}
 
         {/* 左下:操作模式 + 应用到机位 + 重置. */}
-        <div className="absolute bottom-4 left-[60px] flex gap-1 rounded-md border border-white/12 bg-black/70 p-1 backdrop-blur-md">
+        <div className="absolute bottom-4 left-[60px] flex max-w-[calc(100%-370px)] gap-1 overflow-x-auto rounded-md border border-white/12 bg-black/70 p-1 backdrop-blur-md">
           <ModeButton active={mode === 'translate'} onClick={() => setMode('translate')} hint="" icon={Move3D} label={language === 'zh' ? '移动' : 'Move'} />
           <ModeButton active={mode === 'rotate'} onClick={() => setMode('rotate')} hint="" icon={RotateCw} label={language === 'zh' ? '旋转' : 'Rotate'} />
           <ModeButton active={mode === 'scale'} onClick={() => setMode('scale')} hint="" icon={Maximize2} label={language === 'zh' ? '缩放' : 'Scale'} />
@@ -2502,7 +1716,7 @@ export function DirectorStageOverlay() {
         </div>
 
         {/* 右下机位列表. */}
-        <div className="absolute bottom-4 right-4 flex w-[280px] flex-col gap-1.5 rounded-md border border-white/12 bg-black/70 p-2 backdrop-blur-md">
+        <div className="absolute bottom-4 right-4 flex max-h-[41%] w-[280px] flex-col gap-1.5 overflow-y-auto rounded-md border border-white/12 bg-black/70 p-2 backdrop-blur-md">
           <div className="flex items-center justify-between px-1 pb-0.5">
             <span className="text-[11px] font-medium text-white/70">
               {language === 'zh' ? '机位' : 'Cameras'} · {cameras.length}
@@ -2516,7 +1730,7 @@ export function DirectorStageOverlay() {
               <Plus className="h-3 w-3" />
             </button>
           </div>
-          <div className="flex max-h-[200px] flex-col gap-1 overflow-y-auto pr-1">
+          <div className="flex max-h-[120px] shrink-0 flex-col gap-1 overflow-y-auto pr-1">
             {cameras.map((cam) => {
               const isActive = cam.id === activeCameraId;
               const isSelected = selection?.kind === 'camera' && selection.id === cam.id;
@@ -2563,16 +1777,16 @@ export function DirectorStageOverlay() {
           {/* 机位实时预览 —— 离屏按机位 aspect 渲染,700ms 刷新;选中某个
               机位标记时预览它,否则预览活跃机位(参考:右下常驻预览窗)。 */}
           {previewCam ? (
-            <div className="overflow-hidden rounded border border-white/10 bg-black/60">
+            <div className="shrink-0 overflow-hidden rounded border border-white/10 bg-black/60">
               <div
-                className="relative w-full bg-black"
+                className="relative mx-auto max-h-[17vh] w-full bg-black"
                 style={{ aspectRatio: aspectRatioToCss(previewCam.aspect) }}
               >
                 {livePreview ? (
                   <img
                     src={livePreview}
                     alt={`${previewCam.label} preview`}
-                    className="absolute inset-0 h-full w-full object-cover"
+                    className="absolute inset-0 h-full w-full object-contain"
                   />
                 ) : (
                   <div className="absolute inset-0 flex items-center justify-center px-2 text-center text-[10px] text-white/35">
@@ -2645,7 +1859,7 @@ export function DirectorStageOverlay() {
           onPatch={patchStageSettings}
           onClose={() => setEnvPopover(null)}
           hasRefLayer={!!refLayer}
-          onRemoveRefLayer={() => setRefLayer(null)}
+          onRemoveRefLayer={() => { recognition.current?.abort(); setRecognizing(false); setRefLayer(null); }}
         />
       ) : null}
 
@@ -2679,12 +1893,13 @@ export function DirectorStageOverlay() {
         />
       ) : null}
 
+      {timeline && <DirectorTimeline clock={clock} zh={language==='zh'} disabled={capturing} onClose={()=>{freeze();setTimeline(false);}} />}
       {/* 底部状态栏 + 确认. */}
-      <div className="flex items-center justify-between border-t border-white/[0.06] px-4 py-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#101015] px-4 py-3">
         <div className="text-[11px] text-white/40">
           {language === 'zh'
-            ? `${actors.length} 角色 · ${cameras.length} 机位 · 确认两次派生「构图预览」节点 · 从节点直接拉线 = 退出时镜头`
-            : `${actors.length} actors · ${cameras.length} cameras · confirm twice to spawn previews · direct wire = exit view`}
+            ? `${actors.length} 角色 · ${cameras.length} 机位 · 选中角色可设置动作 · 确认两次生成各机位预览`
+            : `${actors.length} actors · ${cameras.length} cameras · select an actor for motion · confirm twice for camera previews`}
         </div>
         <div className="flex items-center gap-2">
           {/* 全景背景 / 标签 / 出图比例(参考底栏右侧工具组)。 */}
@@ -2729,27 +1944,28 @@ export function DirectorStageOverlay() {
             <ChevronDown className="h-3 w-3 opacity-60" />
           </button>
           <div className="mx-1 h-5 w-px bg-white/10" />
-          {/* 动画(BATE):占位按钮,功能待定(按参考先摆上)。 */}
-          <button
-            type="button"
-            title={language === 'zh' ? '即将上线' : 'Coming soon'}
-            className="flex cursor-default items-center gap-1.5 rounded-md border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-[12px] text-white/50"
-          >
-            <Film className="h-3.5 w-3.5" />
-            {language === 'zh' ? '动画(BATE)' : 'Animation (BETA)'}
+          <button type="button" aria-pressed={timeline}
+            onClick={()=>{if(timeline)freeze();setTimeline(!timeline);}}
+            className="flex items-center gap-1.5 rounded-md border border-white/12 px-2.5 py-1.5 text-xs text-white/80 aria-pressed:bg-violet-400/20">
+            <Film size={14}/>{language==='zh'?'时间轴':'Timeline'}
           </button>
           <div className="mx-1 h-5 w-px bg-white/10" />
           <button
             type="button"
-            onClick={closeWithSnapshot}
+            onClick={discardChanges}
             className="rounded-md border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[12px] text-white/70 transition hover:border-white/20 hover:bg-white/[0.08]"
           >
             {language === 'zh' ? '取消' : 'Cancel'}
           </button>
+          <button type="button" disabled={capturing || recognizing || readOnly}
+            onClick={()=>void finalizeConfirm(true)}
+            className="rounded-md border border-white/15 bg-white/5 px-3 py-1.5 text-xs hover:bg-white/10 disabled:opacity-50">
+            {language==='zh'?'保存草稿':'Save draft'}
+          </button>
           <button
             type="button"
             onClick={onConfirm}
-            disabled={capturing}
+            disabled={capturing || recognizing || readOnly}
             className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] transition disabled:opacity-50 ${
               confirmStage === 'armed'
                 ? 'border-amber-300/60 bg-amber-400/[0.22] text-amber-50 hover:border-amber-300/90 hover:bg-amber-400/[0.34]'
@@ -2771,11 +1987,11 @@ export function DirectorStageOverlay() {
 }
 
 /** ============================================================
- *  ActorPanel —— 选中演员时右侧弹出的「属性 / 姿势」双 Tab 面板
+ *  ActorPanel —— 选中演员时右侧的属性、姿势和动作面板
  *  ============================================================ */
 
 function ActorPanel({
-  actor, onUpdate, onApplyPreset, onUpdatePose, onDuplicate, onDelete, disableDelete,
+  actor, onUpdate, onApplyPreset, onUpdatePose, onDuplicate, onDelete, clips, unavailable, showTimeline,
 }: {
   actor: ActorTransform;
   onUpdate: (patch: Partial<ActorTransform>) => void;
@@ -2783,14 +1999,16 @@ function ActorPanel({
   onUpdatePose: (patch: Partial<ActorPose>) => void;
   onDuplicate: () => void;
   onDelete: () => void;
-  disableDelete: boolean;
+  clips: Clip[];
+  unavailable: boolean;
+  showTimeline: () => void;
 }) {
   const language = useStore((s) => s.language);
-  const [mainTab, setMainTab] = useState<'properties' | 'pose'>('properties');
+  const [mainTab, setMainTab] = useState<'properties' | 'pose' | 'motion'>('properties');
   const [poseTab, setPoseTab] = useState<'preset' | 'manual'>('preset');
 
   return (
-    <div className="absolute right-4 top-4 z-30 flex w-[280px] flex-col gap-2 rounded-md border border-white/12 bg-black/80 p-3 backdrop-blur-xl">
+    <div className="absolute right-4 top-14 z-30 flex max-h-[calc(59%-5rem)] w-[280px] flex-col gap-2 rounded-md border border-white/12 bg-black/80 p-3 backdrop-blur-xl">
       {/* Tab header. */}
       <div className="flex items-center gap-2 border-b border-white/[0.06] pb-2">
         <button
@@ -2815,12 +2033,27 @@ function ActorPanel({
         >
           {language === 'zh' ? '姿势' : 'Pose'}
         </button>
-        <div className="ml-auto flex items-center gap-1 text-white/40">
-          <Lock className="h-3.5 w-3.5 cursor-not-allowed opacity-50" />
-        </div>
+        <button type="button" onClick={()=>{setMainTab('motion');showTimeline();}}
+          aria-pressed={mainTab==='motion'}
+          className="flex items-center gap-1 rounded px-2 py-1 text-xs text-white/60 hover:bg-white/5 aria-pressed:bg-violet-400/20 aria-pressed:text-violet-100">
+          <Film size={13}/>{language==='zh'?'动作':'Motion'}
+        </button>
       </div>
 
-      {mainTab === 'properties'
+      <div key={mainTab} className="min-h-0 overflow-y-auto">
+      {mainTab === 'motion'
+        ? <MotionPicker clips={clips} unavailable={unavailable} actor={actor} zh={language==='zh'}
+          onChange={(motion, yaw) => {
+            if (!motion) {
+              onUpdate({motion:undefined, pose:actor.manualPose ?? POSE_PRESETS['站立'], manualPose:undefined});
+              return;
+            }
+            showTimeline();
+            onUpdate(actor.motion?.clip === motion.clip ? (yaw === undefined ? {motion} : {motion,rotationY:yaw}) : {
+              motion, pose:{}, manualPose:actor.manualPose ?? actor.pose,
+            });
+          }}/>
+        : mainTab === 'properties'
         ? <ActorPropertiesContent actor={actor} onUpdate={onUpdate} />
         : <ActorPoseContent
             actor={actor}
@@ -2831,8 +2064,9 @@ function ActorPanel({
           />
       }
 
+      </div>
       {/* 底部:复制 / 删除 - 不论哪个 tab 都常驻. */}
-      <div className="mt-1 grid grid-cols-2 gap-2 border-t border-white/[0.06] pt-2">
+      <div className="mt-1 grid shrink-0 grid-cols-2 gap-2 border-t border-white/[0.06] pt-2">
         <button
           type="button"
           onClick={onDuplicate}
@@ -2843,7 +2077,6 @@ function ActorPanel({
         <button
           type="button"
           onClick={onDelete}
-          disabled={disableDelete}
           className="rounded border border-rose-400/30 bg-rose-500/[0.10] px-2 py-1.5 text-[11.5px] text-rose-200 transition hover:border-rose-400/60 hover:bg-rose-500/[0.22] disabled:cursor-not-allowed disabled:opacity-40"
         >
           {language === 'zh' ? '删除' : 'Delete'}
@@ -2881,7 +2114,7 @@ function ActorPropertiesContent({ actor, onUpdate }: {
       </Field>
 
       {/* 位置 */}
-      <Field label={language === 'zh' ? '位置' : 'Position'}>
+      <Field label={travelOf(actor.motion) ? (language === 'zh' ? '走位起点' : 'Path start') : (language === 'zh' ? '位置' : 'Position')}>
         <Vec3Input
           value={actor.position}
           onChange={(v) => onUpdate({ position: v })}
@@ -3156,7 +2389,7 @@ function CameraDetailPanel({ camera, isActive, onApplyViewToCamera, onSwitchToCa
 }) {
   const language = useStore((s) => s.language);
   return (
-    <div className="absolute right-4 top-4 z-30 flex w-[260px] flex-col gap-2 rounded-md border border-amber-300/30 bg-black/80 p-3 backdrop-blur-xl">
+    <div className="absolute right-4 top-14 z-30 flex max-h-[calc(59%-5rem)] w-[280px] overflow-auto flex-col gap-2 rounded-md border border-amber-300/30 bg-black/80 p-3 backdrop-blur-xl">
       <div className="flex items-center gap-2 text-[11.5px] text-white/80">
         <VideoIcon className="h-3.5 w-3.5 text-amber-300" />
         <span className="font-medium">{camera.label}</span>
@@ -3490,7 +2723,7 @@ function StageHelpPanel({ onClose }: { onClose: () => void }) {
       <Section title={zh ? '机位' : 'Cameras'}>
         <Row label={zh ? '应用当前视角到机位' : 'Apply view to camera'} keys={<Key>C</Key>} />
         <Row label={zh ? '确认构图 · 派生预览' : 'Confirm & derive previews'} keys={<Key>{zh ? '确认构图 ×2' : 'Confirm ×2'}</Key>} />
-        <Row label={zh ? '直接从节点拉线' : 'Wire node directly'} keys={<Key>{zh ? '输出退出时镜头' : 'Exit-view output'}</Key>} />
+        <Row label={zh ? '直接从节点拉线' : 'Wire node directly'} keys={<Key>{zh ? '输出上次保存的封面' : 'Last saved cover'}</Key>} />
       </Section>
     </div>
   );

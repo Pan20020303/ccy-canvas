@@ -67,6 +67,11 @@ type ProjectMember struct {
 	CreatedAt time.Time
 }
 
+// CanEditCanvas governs ordinary writes, named snapshots and restores.
+func CanEditCanvas(role string) bool {
+	return role == "creator" || role == "admin" || role == "collaborator"
+}
+
 // Folder groups projects on the homepage grid.
 type Folder struct {
 	ID        string

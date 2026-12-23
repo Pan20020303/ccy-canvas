@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Download, Expand, Grid2X2, ImagePlus, Info, Loader2, MoreHorizontal, PanelLeft, X } from 'lucide-react';
 import { toast } from 'sonner';
-import BatchDownloadPanel from '../BatchDownloadPanel';
 import { toRenderableMediaUrl } from '../../reference-media';
 import { useActiveProjectReadOnly, useStore } from '../../store';
 import { imageGalleryEntries } from '../../image-result-group';
 import { mediaDimCache, rememberMediaDims } from '../../media-dims';
 import './image-result-gallery.css';
+
+const BatchDownloadPanel = lazy(() => import('../BatchDownloadPanel'));
 
 export type ImageResultGalleryMode = 'panel' | 'fullscreen';
 export type ImageResultAnchor = Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>;
@@ -197,7 +198,7 @@ export function ImageResultGallery({ images, primaryUrl, name = '图片', zh, mo
           <img src={toRenderableMediaUrl(url, { thumbWidth: 256 })} alt="" draggable={false} />
         </button>)}</div>
       </div> : <div className="image-result-grid">{images.map(tile)}</div>}
-      {downloadOpen && <BatchDownloadPanel items={downloads} zh={zh} onClose={() => setDownloadOpen(false)} />}
+      {downloadOpen && <Suspense fallback={null}><BatchDownloadPanel items={downloads} zh={zh} onClose={() => setDownloadOpen(false)} /></Suspense>}
     </section>
   </div>, document.body);
 }

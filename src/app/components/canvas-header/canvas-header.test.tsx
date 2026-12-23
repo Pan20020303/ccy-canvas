@@ -37,8 +37,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   mocks.projects.mockResolvedValue(projects); mocks.folders.mockResolvedValue([{id:'f1',name:'作品集',created_at:'2026-09-14'}]); mocks.news.mockResolvedValue([]); mocks.ledger.mockResolvedValue([]);
-  mocks.save.mockImplementation(async () => { useStore.setState({canvasSaveStatus:'saved'}); });
-  mocks.create.mockResolvedValue({id:'created'}); mocks.switch.mockResolvedValue(undefined);
+  mocks.save.mockImplementation(async () => { useStore.setState({canvasSaveStatus:'saved'}); return true; });
+  mocks.create.mockResolvedValue({id:'created'}); mocks.switch.mockImplementation(async (id: string) => { useStore.setState({ activeBackendProjectId:id, activeProjectId:id }); return true; });
   useStore.setState({...initialState,language:'zh',theme:'dark',backendProjects:projects,activeBackendProjectId:'p1',activeProjectId:'p1',canvasHydrated:true,canvasSaveStatus:'saved',backendSyncing:false,activeRun:null,nodes:[],edges:[],groups:[],tasks:[],agentPanelOpen:false,saveCanvasToBackend:mocks.save,createBackendProject:mocks.create,switchBackendProject:mocks.switch});
   useAgentCanvasActivityStore.setState({runId:null,finished:true,phase:'hidden'});
   host=document.createElement('div'); document.body.append(host); root=createRoot(host);

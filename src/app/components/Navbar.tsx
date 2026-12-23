@@ -56,8 +56,8 @@ export const Navbar = () => {
     if (!state.activeBackendProjectId) { toast.info("当前为本地画布，修改保存在此设备。"); return; }
     if (project?.my_role === "visitor") { toast.info("当前画布为只读权限。"); return; }
     if (!state.canvasHydrated || state.backendSyncing) { toast.info("画布尚未加载完成。"); return; }
-    await state.saveCanvasToBackend({ force: true });
-    if (useStore.getState().canvasSaveStatus === "error") toast.error("保存失败，请检查连接后重试。");
+    const saved = await state.saveCanvasToBackend();
+    if (!saved || useStore.getState().canvasSaveStatus === "error") toast.error("保存失败，请检查连接后重试。");
     else toast.success("画布已保存");
   };
   return <>

@@ -189,6 +189,8 @@ export function setReferencePayloadValue(nodeId: string, value: string) {
   transientReferencePayloadValues.set(nodeId, value);
 }
 
+export function clearReferencePayloads() { transientReferencePayloadValues.clear(); }
+
 export function clearReferencePayloadValue(nodeId: string) {
   transientReferencePayloadValues.delete(nodeId);
 }

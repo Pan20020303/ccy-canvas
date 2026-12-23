@@ -9,31 +9,42 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const insertCanvasVersion = `-- name: InsertCanvasVersion :one
-INSERT INTO canvas_versions (project_id, nodes, edges, groups, label, created_by)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, created_at
+// Serialize version changes per project. NO KEY UPDATE still permits foreign
+// key checks from concurrent first saves, which are resolved by snapshot CAS.
+func (q *Queries) LockVersionProject(ctx context.Context, projectID pgtype.UUID) (ProjectOwnerCollabRow, error) {
+	var r ProjectOwnerCollabRow
+	err := q.db.QueryRow(ctx, getProjectIsCollaborative+" FOR NO KEY UPDATE", projectID).Scan(&r.OwnerID, &r.IsCollaborative)
+	return r, err
+}
+
+func (q *Queries) LockVersionMember(ctx context.Context, projectID, userID pgtype.UUID) (string, error) {
+	var role string
+	err := q.db.QueryRow(ctx, getProjectMemberRole+" FOR SHARE", projectID, userID).Scan(&role)
+	return role, err
+}
+
+const backupCanvasVersion = `-- name: BackupCanvasVersion :one
+WITH snapshot AS (
+    SELECT nodes, edges, groups, version FROM canvas_snapshots WHERE project_id = $1 FOR UPDATE
+)
+INSERT INTO canvas_versions (project_id, nodes, edges, groups, label, created_by, created_at)
+SELECT $1, COALESCE(s.nodes, '[]'), COALESCE(s.edges, '[]'), COALESCE(s.groups, '[]'), $2, $3, clock_timestamp()
+FROM (VALUES (1)) AS seed(n) LEFT JOIN snapshot s ON TRUE
+WHERE COALESCE(s.version, 0) = $4::integer
+RETURNING id
 `
 
-type InsertCanvasVersionParams struct {
-	ProjectID pgtype.UUID `json:"project_id"`
-	Nodes     []byte      `json:"nodes"`
-	Edges     []byte      `json:"edges"`
-	Groups    []byte      `json:"groups"`
-	Label     string      `json:"label"`
-	CreatedBy pgtype.UUID `json:"created_by"`
+type BackupCanvasVersionParams struct {
+	ProjectID       pgtype.UUID
+	Label           string
+	CreatedBy       pgtype.UUID
+	ExpectedVersion int32
 }
 
-type InsertCanvasVersionRow struct {
-	ID        pgtype.UUID        `json:"id"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) InsertCanvasVersion(ctx context.Context, arg InsertCanvasVersionParams) (InsertCanvasVersionRow, error) {
-	row := q.db.QueryRow(ctx, insertCanvasVersion, arg.ProjectID, arg.Nodes, arg.Edges, arg.Groups, arg.Label, arg.CreatedBy)
-	var i InsertCanvasVersionRow
-	err := row.Scan(&i.ID, &i.CreatedAt)
-	return i, err
+func (q *Queries) BackupCanvasVersion(ctx context.Context, arg BackupCanvasVersionParams) (pgtype.UUID, error) {
+	var id pgtype.UUID
+	err := q.db.QueryRow(ctx, backupCanvasVersion, arg.ProjectID, arg.Label, arg.CreatedBy, arg.ExpectedVersion).Scan(&id)
+	return id, err
 }
 
 const listCanvasVersions = `-- name: ListCanvasVersions :many
@@ -71,21 +82,19 @@ func (q *Queries) ListCanvasVersions(ctx context.Context, projectID pgtype.UUID)
 }
 
 const getCanvasVersion = `-- name: GetCanvasVersion :one
-SELECT id, project_id, nodes, edges, groups FROM canvas_versions WHERE id = $1
+SELECT nodes, edges, groups FROM canvas_versions WHERE id = $1 AND project_id = $2
 `
 
 type GetCanvasVersionRow struct {
-	ID        pgtype.UUID `json:"id"`
-	ProjectID pgtype.UUID `json:"project_id"`
-	Nodes     []byte      `json:"nodes"`
-	Edges     []byte      `json:"edges"`
-	Groups    []byte      `json:"groups"`
+	Nodes  []byte `json:"nodes"`
+	Edges  []byte `json:"edges"`
+	Groups []byte `json:"groups"`
 }
 
-func (q *Queries) GetCanvasVersion(ctx context.Context, id pgtype.UUID) (GetCanvasVersionRow, error) {
-	row := q.db.QueryRow(ctx, getCanvasVersion, id)
+func (q *Queries) GetCanvasVersion(ctx context.Context, id, projectID pgtype.UUID) (GetCanvasVersionRow, error) {
+	row := q.db.QueryRow(ctx, getCanvasVersion, id, projectID)
 	var i GetCanvasVersionRow
-	err := row.Scan(&i.ID, &i.ProjectID, &i.Nodes, &i.Edges, &i.Groups)
+	err := row.Scan(&i.Nodes, &i.Edges, &i.Groups)
 	return i, err
 }
 
@@ -93,11 +102,12 @@ const pruneCanvasVersions = `-- name: PruneCanvasVersions :exec
 DELETE FROM canvas_versions
 WHERE project_id = $1
   AND id NOT IN (
-    SELECT id FROM canvas_versions WHERE project_id = $1 ORDER BY created_at DESC LIMIT $2
+    SELECT id FROM canvas_versions WHERE project_id = $1
+    ORDER BY (id = $3) DESC, created_at DESC, id DESC LIMIT $2
   )
 `
 
-func (q *Queries) PruneCanvasVersions(ctx context.Context, projectID pgtype.UUID, keep int32) error {
-	_, err := q.db.Exec(ctx, pruneCanvasVersions, projectID, keep)
+func (q *Queries) PruneCanvasVersions(ctx context.Context, projectID pgtype.UUID, keep int32, preserve pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, pruneCanvasVersions, projectID, keep, preserve)
 	return err
 }

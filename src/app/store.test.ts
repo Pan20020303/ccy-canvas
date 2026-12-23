@@ -868,7 +868,9 @@ describe("workspace control bar state", () => {
     }));
 
     try {
-      const { useStore } = await loadStore();
+      const { useStore, bindStorageToUser } = await loadStore();
+      await bindStorageToUser('task-owner');
+      useStore.setState({ canvasHydrated: true });
       useStore.setState({ activeBackendProjectId: "stream-project" });
       useStore.getState().updateNodeData("2", {
         status: "running",
@@ -913,7 +915,9 @@ describe("workspace control bar state", () => {
     vi.stubGlobal('EventSource', MockStream);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }))));
     try {
-      const { useStore } = await loadStore();
+      const { useStore, bindStorageToUser } = await loadStore();
+      await bindStorageToUser('task-owner');
+      useStore.setState({ canvasHydrated: true });
       const old = 'https://example.com/previous.png';
       useStore.getState().updateNodeData('2', {
         url: old, status: 'running', taskId: 'preview-task', queuedAfterTimeout: true, versions: [],
@@ -995,7 +999,9 @@ describe("workspace control bar state", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     try {
-      const { useStore } = await loadStore();
+      const { useStore, bindStorageToUser } = await loadStore();
+      await bindStorageToUser('task-owner');
+      useStore.setState({ canvasHydrated: true });
       useStore.setState({ activeBackendProjectId: "batch-project" });
       useStore.getState().updateNodeData("2", {
         status: "running",
@@ -1047,7 +1053,9 @@ describe("workspace control bar state", () => {
     }));
 
     try {
-      const { useStore } = await loadStore();
+      const { useStore, bindStorageToUser } = await loadStore();
+      await bindStorageToUser('task-owner');
+      useStore.setState({ canvasHydrated: true });
       useStore.setState({ activeBackendProjectId: "depth-project" });
       useStore.getState().updateNodeData("2", {
         status: "running",
@@ -2345,7 +2353,7 @@ describe("keyboard shortcuts + undo/redo/delete", () => {
     useStore.getState().undoCanvas();
     expect(useStore.getState().redoStack.length).toBeGreaterThan(0);
     // Any node change (a fresh edit) invalidates redo.
-    useStore.getState().onNodesChange([{ type: "add", item: { id: "kbd-b", type: "textNode", position: { x: 10, y: 10 }, data: {} } } as never]);
+    useStore.getState().onNodesChange([{ type: "add", id: "kbd-b", item: { id: "kbd-b", type: "textNode", position: { x: 10, y: 10 }, data: {} } }]);
     expect(useStore.getState().redoStack.length).toBe(0);
   });
 });

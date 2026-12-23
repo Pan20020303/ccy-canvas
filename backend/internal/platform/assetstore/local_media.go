@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -33,10 +34,12 @@ var errThumbnailUnavailable = errors.New("thumbnail unavailable")
 // LocalMediaHandler serves the existing /uploads/* namespace. Its cache is a
 // sibling directory outside that public namespace, never a new public route.
 type LocalMediaHandler struct {
-	root     string
-	cacheDir string
-	slots    chan struct{}
-	flights  singleflight.Group
+	root      string
+	cacheDir  string
+	slots     chan struct{}
+	waiters   chan struct{}
+	nextSweep atomic.Int64
+	flights   singleflight.Group
 	// promotedURL repairs legacy canvas snapshots that still reference the
 	// short-lived staging path after the object was moved to cloud storage.
 	promotedURL func(string) (string, bool)
@@ -63,6 +66,7 @@ func NewLocalMediaHandler(root string) http.Handler {
 		root:        root,
 		cacheDir:    cacheDir,
 		slots:       make(chan struct{}, 2),
+		waiters:     make(chan struct{}, 24),
 		promotedURL: promotedStagingURL,
 	}
 }
@@ -160,6 +164,7 @@ func (h *LocalMediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, requested := r.URL.Query()["w"]; !requested {
+		w.Header().Set("ETag", `"`+thumbnailVersion(key, info, 0)+`"`)
 		w.Header().Set("Cache-Control", "public, max-age=31536000")
 		http.ServeContent(w, r, filepath.Base(key), info.ModTime(), source)
 		return
@@ -187,13 +192,15 @@ func (h *LocalMediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if _, err := os.Stat(cachePath); err == nil {
 				return nil, nil
 			}
-			select {
-			case h.slots <- struct{}{}:
-				defer func() { <-h.slots }()
-			default:
-				return nil, errThumbnailUnavailable
+			if err := h.acquireSlot(r.Context()); err != nil {
+				return nil, err
 			}
-			return nil, h.buildThumbnail(r.Context(), key, width, version, cachePath)
+			defer func() { <-h.slots }()
+			if err := h.buildThumbnail(r.Context(), key, width, version, cachePath); err != nil {
+				return nil, err
+			}
+			h.scheduleSweep()
+			return nil, nil
 		})
 		select {
 		case <-r.Context().Done():

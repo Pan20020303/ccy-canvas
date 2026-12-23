@@ -1,7 +1,7 @@
 import { getModelTemplate } from '../../model-templates';
 import type { AppProviderConfig } from '../../api/providerConfigs';
 import { supportsModelVision } from '../../model-vision';
-import { PROP_DEFS } from './director-props';
+import { PROP_DEFS, propDefOf } from './director-props';
 
 /**
  * AI 站位识别(director blocking recognition)的纯逻辑:
@@ -19,31 +19,71 @@ export type BlockingPlan = { actors: BlockingActor[]; props: BlockingProp[] };
 /** 与 ReferenceLayerPlane 相同的平铺尺寸:长边 10,短边按图片宽高比。 */
 export function stagePlaneSize(imgW: number, imgH: number): { w: number; h: number } {
   const long = 10;
-  const ar = imgW > 0 && imgH > 0 ? imgW / imgH : 16 / 9;
+  const ratio = imgW / imgH;
+  const ar = imgW > 0 && imgH > 0 && Number.isFinite(ratio) && ratio > 0 ? ratio : 16 / 9;
   return ar >= 1 ? { w: long, h: long / ar } : { w: long * ar, h: long };
 }
 
 export function buildBlockingPrompt(imgW: number, imgH: number): string {
   const { w, h } = stagePlaneSize(imgW, imgH);
   const propList = PROP_DEFS.map((d) => `${d.id}(${d.zh})`).join('、');
+  const range = (edge: number) => {
+    const half = Number((edge / 2).toFixed(4));
+    const limit = Number.isInteger(half) ? half.toFixed(1) : String(half);
+    return `[-${limit}, ${limit}]`;
+  };
   return [
-    '你是舞台调度助手。分析这张画面中的人物与主要物体,把它们的落点映射到一个俯视舞台坐标系。',
-    `坐标系:画面平铺在舞台地面,画面中心 = 原点。x 轴向右、z 轴向下(画面下缘为 +z)。画面宽对应 x ∈ [${(-w / 2).toFixed(1)}, ${(w / 2).toFixed(1)}],画面高对应 z ∈ [${(-h / 2).toFixed(1)}, ${(h / 2).toFixed(1)}]。`,
-    '每个人物:估计其脚下站位 (x,z)、身体朝向 rotationY(弧度;0 表示面向 +z 即画面下方/镜头,逆时针为正,如面向画面右侧为 -1.57)、给一个简短 label(如"男主"、"穿红衣的人")。',
-    `每个主要物体:从道具清单中选最接近的 assetId,并给出 (x,z)、rotationY、相对大小 scale(1 为常规)。清单:${propList}。清单里没有合适的就跳过该物体。`,
-    '只输出 JSON,不要任何解释或代码围栏,格式:',
-    '{"actors":[{"label":"男主","x":0,"z":1.2,"rotationY":0}],"props":[{"assetId":"chair","x":-2,"z":0.5,"rotationY":0,"scale":1}]}',
+    '你是舞台调度助手。把参考画面平铺在舞台地面，根据人物双脚和道具接地点摆放。画面中心是原点。',
+    `画面向右是 +x，向下是 +z。落点范围为 x ∈ ${range(w)}，z ∈ ${range(h)}。使用舞台单位，长边为 10。`,
+    'rotationY 为绕 Y 轴的弧度。朝画面下方为 0，朝右为 +1.5708，朝左为 -1.5708，朝上为 3.1416。车头也遵循此约定。',
+    '最多 20 人。label 使用简短描述，x 和 z 取双脚中点。如果能明确判断人物面向某个目标，可提供 lookAt 的地面坐标，它优先于 rotationY。无法判断时省略 lookAt。',
+    `最多 30 个道具。从以下清单选择 assetId，无法匹配时跳过。scale 为物体比例，正常为 1，范围 0.3 到 3。\n${propList}`,
+    '只输出 JSON，所有坐标和角度使用有限数字。以下例子中人物面向右边的椅子。',
+    '{"actors":[{"label":"人物甲","x":-1,"z":0,"rotationY":1.5708,"lookAt":{"x":1,"z":0}}],"props":[{"assetId":"chair","x":1,"z":0,"rotationY":-1.5708,"scale":1}]}',
     '没有识别到人物或物体时对应数组给 []。',
   ].join('\n');
 }
 
-const clampCoord = (v: unknown, lim: number): number => {
-  const n = typeof v === 'number' && Number.isFinite(v) ? v : 0;
-  return Math.max(-lim, Math.min(lim, n));
-};
+type Point = { x: number; z: number };
+type Entry = Record<string, unknown>;
+
+function isEntry(value: unknown): value is Entry {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finite(value: unknown): number | null {
+  if (typeof value === 'string' && /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) value = Number(value);
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function point(entry: unknown, w: number, h: number): Point | null {
+  if (!isEntry(entry)) return null;
+  const x = finite(entry.x), z = finite(entry.z);
+  if (x == null || z == null) return null;
+  return {
+    x: Math.max(-w / 2, Math.min(w / 2, x)),
+    z: Math.max(-h / 2, Math.min(h / 2, z)),
+  };
+}
+
+// Three.js applies positive yaw from local +Z toward +X. A coincident
+// target has no direction, so keep the explicitly supplied facing.
+function facing(position: Point, entry: Entry, target: Point | null = null): number {
+  if (target) {
+    const dx = target.x - position.x, dz = target.z - position.z;
+    if (Math.hypot(dx, dz) > 1e-6) return Math.atan2(dx, dz);
+  }
+  const radians = finite(entry.rotationY);
+  if (radians != null && Math.abs(radians) <= 2 * Math.PI + 0.001) return radians;
+  const degrees = finite(entry.rotationDegrees);
+  return degrees != null && Math.abs(degrees) <= 360 ? degrees * Math.PI / 180 : 0;
+}
 
 /** 解析模型输出为站位方案。宽容:剥围栏、截取首个 {...} 块;失败返回 null。 */
-export function parseBlockingPlan(raw: string): BlockingPlan | null {
+export function parseBlockingPlan(raw: string, imgW?: number, imgH?: number): BlockingPlan | null {
+  if (typeof raw !== 'string' || raw.length > 256 * 1024) return null;
+  const { w, h } = imgW === undefined && imgH === undefined
+    ? { w: 10, h: 10 } : stagePlaneSize(imgW ?? 0, imgH ?? 0);
   let text = raw.trim();
   const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fence) text = fence[1].trim();
@@ -56,28 +96,33 @@ export function parseBlockingPlan(raw: string): BlockingPlan | null {
   } catch {
     return null;
   }
-  const obj = parsed as { actors?: unknown; props?: unknown };
-  const validPropIds = new Set(PROP_DEFS.map((d) => d.id));
-  const actors: BlockingActor[] = (Array.isArray(obj.actors) ? obj.actors : [])
-    .filter((a): a is Record<string, unknown> => !!a && typeof a === 'object')
-    .slice(0, 20)
-    .map((a, i) => ({
-      label: typeof a.label === 'string' && a.label.trim() ? a.label.trim().slice(0, 20) : `角色${i + 1}`,
-      x: clampCoord(a.x, 5),
-      z: clampCoord(a.z, 5),
-      rotationY: clampCoord(a.rotationY, Math.PI * 2),
-    }));
-  const props: BlockingProp[] = (Array.isArray(obj.props) ? obj.props : [])
-    .filter((p): p is Record<string, unknown> => !!p && typeof p === 'object')
-    .filter((p) => typeof p.assetId === 'string' && validPropIds.has(p.assetId))
-    .slice(0, 30)
-    .map((p) => ({
-      assetId: p.assetId as string,
-      x: clampCoord(p.x, 5),
-      z: clampCoord(p.z, 5),
-      rotationY: clampCoord(p.rotationY, Math.PI * 2),
-      scale: Math.max(0.3, Math.min(3, typeof p.scale === 'number' && Number.isFinite(p.scale) ? p.scale : 1)),
-    }));
+  if (!isEntry(parsed)) return null;
+  const actors: BlockingActor[] = [], props: BlockingProp[] = [];
+  for (const entry of Array.isArray(parsed.actors) ? parsed.actors : []) {
+    if (!isEntry(entry)) continue;
+    const position = point(entry, w, h);
+    if (!position) continue;
+    const label = typeof entry.label === 'string' ? entry.label.replace(/\s+/g, ' ').trim() : '';
+    actors.push({
+      ...position,
+      label: Array.from(label).slice(0, 20).join('') || `角色${actors.length + 1}`,
+      rotationY: facing(position, entry, point(entry.lookAt, w, h)),
+    });
+    if (actors.length === 20) break;
+  }
+  for (const entry of Array.isArray(parsed.props) ? parsed.props : []) {
+    if (!isEntry(entry) || typeof entry.assetId !== 'string') continue;
+    const assetId = entry.assetId.trim();
+    const prop = propDefOf(assetId);
+    const position = point(entry, w, h);
+    if (!position || prop.id !== assetId) continue;
+    const yaw = facing(position, entry) - (prop.forwardYaw ?? 0);
+    props.push({
+      ...position, assetId, rotationY: yaw,
+      scale: Math.max(0.3, Math.min(3, finite(entry.scale) ?? 1)),
+    });
+    if (props.length === 30) break;
+  }
   if (actors.length === 0 && props.length === 0) return null;
   return { actors, props };
 }
@@ -89,11 +134,10 @@ export function pickVisionModel(configs: AppProviderConfig[]): string | null {
   const seen = new Set<string>();
   for (const cfg of configs) {
     if (cfg.service_type !== 'text') continue;
-    for (const m of cfg.model_list ?? []) {
-      if (m && !seen.has(m)) { seen.add(m); textModels.push(m); }
+    for (const candidate of [...(cfg.model_list ?? []), cfg.default_model]) {
+      const m = typeof candidate === 'string' ? candidate.trim() : '';
+      if (m && !seen.has(m) && supportsModelVision(m, cfg)) { seen.add(m); textModels.push(m); }
     }
   }
-  const byTemplate = textModels.find((m) => getModelTemplate(m)?.supportsVision);
-  if (byTemplate) return byTemplate;
-  return textModels.find((m) => supportsModelVision(m)) ?? null;
+  return textModels.find((m) => getModelTemplate(m)?.supportsVision) ?? textModels[0] ?? null;
 }

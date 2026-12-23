@@ -15,12 +15,17 @@ export function listVersions(projectId: string): Promise<CanvasVersion[]> {
   return apiClient.get<CanvasVersion[]>(`/api/app/projects/${projectId}/versions`);
 }
 
-/** 把当前画布存为一个版本(可带标签)。 */
-export function saveVersion(projectId: string, label: string): Promise<{ id: string }> {
-  return apiClient.post<{ id: string }>(`/api/app/projects/${projectId}/versions`, { label });
+type VersionReceipt = { id: string; version: number };
+
+export function saveVersion(projectId: string, label: string, expectedVersion: number): Promise<VersionReceipt> {
+  return apiClient.post<VersionReceipt>(`/api/app/projects/${projectId}/versions`, {
+    label, expected_version: expectedVersion,
+  });
 }
 
-/** 恢复到某版本(后端会先自动备份当前画布,故恢复本身可撤销)。 */
-export function restoreVersion(versionId: string): Promise<void> {
-  return apiClient.post(`/api/app/versions/${versionId}/restore`, {});
+/** The returned id identifies the automatic backup in the same transaction. */
+export function restoreVersion(projectId: string, versionId: string, expectedVersion: number): Promise<VersionReceipt> {
+  return apiClient.post<VersionReceipt>(`/api/app/versions/${versionId}/restore`, {
+    project_id: projectId, expected_version: expectedVersion,
+  });
 }

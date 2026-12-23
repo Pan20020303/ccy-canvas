@@ -40,6 +40,7 @@ import (
 	"ccy-canvas/backend/internal/modelcatalog/domain"
 	"ccy-canvas/backend/internal/platform/assetstore"
 	"ccy-canvas/backend/internal/platform/crypto"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 	"ccy-canvas/backend/internal/shared/apperror"
 	"ccy-canvas/backend/internal/shared/safehttp"
 
@@ -166,6 +167,8 @@ type Cache interface {
 }
 
 type AssetPersistPayload struct {
+	ProjectID   string
+	Retry       bool
 	LogID       string
 	UserID      string
 	NodeID      string
@@ -209,11 +212,10 @@ type Service struct {
 	assetQueue AssetPersistEnqueuer
 }
 
-// creditcharger mirrors credits/application.Charger as a local interface so
-// this package stays free of a credits import. main wires the concrete one.
+// The credit service only debits within the owning transaction. The durable
+// task repository is the single owner of all charge/refund transitions.
 type creditcharger interface {
 	Reserve(ctx context.Context, userID, projectID string, amount int32, reason string) (string, error)
-	Refund(ctx context.Context, userID, projectID, scope string, amount int32, reason string) error
 }
 
 // ErrInsufficientCredits is re-exported so the HTTP handler can detect it
@@ -343,66 +345,31 @@ func resolveCreditCost(schemaRaw []byte, model string) int32 {
 	return defaultCreditCost
 }
 
-// ResolveGenerationCost determines how many credits this request will cost
-// by selecting the same provider config the generation will use and reading
-// its configured price. Returns 0 when no provider can be resolved (the
-// generation will then fail on its own without having charged anything).
-func (s *Service) ResolveGenerationCost(req GenerateRequest) int32 {
-	candidates, err := s.buildCandidates(req)
-	if err != nil || len(candidates) == 0 {
-		return 0
+// QuoteGeneration validates the selected channel before reserving. A failed
+// lookup must not be mistaken for a free generation that can succeed later.
+func (s *Service) QuoteGeneration(req *GenerateRequest) (int32, error) {
+	candidates, err := s.buildCandidates(*req)
+	if err != nil {
+		return 0, err
 	}
-	// Scale the flat per-model price by the billable unit count (image → clamped
-	// output count) so a multi-output request reserves proportionally, not flat.
-	return resolveCreditCost(candidates[0].cfg.ParameterSchema, req.Model) * billableUnits(req)
+	if len(candidates) == 0 {
+		return 0, apperror.New(apperror.CodeInvalidInput, "没有可用的模型渠道")
+	}
+	channel := candidates[0].cfg
+	req.ProviderConfigID = channel.ID
+	amount := int64(resolveCreditCost(channel.ParameterSchema, req.Model)) * int64(billableUnits(*req))
+	if amount > math.MaxInt32 {
+		return 0, apperror.New(apperror.CodeInvalidInput, "模型积分设置超出可用范围")
+	}
+	return int32(amount), nil
 }
 
-// ReserveCredits deducts amount at submit. Returns ErrInsufficientCredits
-// when the balance can't cover it. No-op when charging isn't wired.
+// ReserveCredits must run inside the task/stream creation transaction.
 func (s *Service) ReserveCredits(ctx context.Context, userID, projectID string, amount int32, reason string) (string, error) {
 	if s.credits == nil || amount <= 0 || userID == "" {
-		return "personal", nil
+		return "", errors.New("invalid generation credit reservation")
 	}
 	return s.credits.Reserve(ctx, userID, projectID, amount, reason)
-}
-
-// RefundCredits returns amount after a terminal failure. Money-adjacent, so
-// it is deliberately NOT single-shot: it retries a few times on its own
-// background context (the caller's ctx is often already cancelled — a client
-// hang-up must never eat a refund). A refund that still fails after all
-// attempts is logged loudly as an invariant breach for manual reconciliation.
-func (s *Service) RefundCredits(ctx context.Context, userID, projectID, scope string, amount int32, reason string) {
-	if s.credits == nil || amount <= 0 || userID == "" {
-		return
-	}
-	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		lastErr = s.credits.Refund(rctx, userID, projectID, scope, amount, reason)
-		cancel()
-		if lastErr == nil {
-			return
-		}
-		log.Printf("[credits] refund attempt %d/3 failed for user %s amount %d (%s): %v", attempt, userID, amount, reason, lastErr)
-		time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-	}
-	log.Printf("[credits] INVARIANT BREACH: refund LOST after 3 attempts — user %s amount %d reason %q: %v (manual reconciliation required)", userID, amount, reason, lastErr)
-	// Observability only (no billing-logic change): surface the lost refund as an
-	// admin alert so ops can reconcile it manually, instead of it dying in a log
-	// nobody reads. Best-effort with a fresh context — the caller's may be done.
-	actx, acancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer acancel()
-	errMsg := "unknown"
-	if lastErr != nil {
-		errMsg = lastErr.Error()
-	}
-	s.CreateAdminAlert(actx, domain.AdminAlert{
-		ServiceType:  "credits",
-		ErrorCode:    "refund_lost",
-		ErrorMessage: fmt.Sprintf("退款丢失,需人工对账 — 用户 %s 金额 %d 原因 %q: %s", userID, amount, reason, errMsg),
-		Source:       "credits",
-		Severity:     "high",
-	})
 }
 
 // NewService creates a new model catalog Service.
@@ -428,10 +395,6 @@ func channelHealthCacheKey(id string) string {
 }
 
 const unreadAlertsCacheKey = "alerts:unread_count:global"
-
-func generationTaskCacheKey(requestID string) string {
-	return "generation_task:" + requestID
-}
 
 func normalizeProviderConfig(pc *domain.ProviderConfig) {
 	pc.BaseURL = normalizeGatewayBaseURL(pc.BaseURL, pc.APISpec)
@@ -1148,12 +1111,15 @@ type GenerateRequest struct {
 
 // GenerateResult carries the generation result.
 type GenerateResult struct {
-	Type    string `json:"type"`    // "text" or "url"
-	Content string `json:"content"` // text content or image URL (first, for back-compat)
+	promotedPaths []string
+	Type          string `json:"type"`    // "text" or "url"
+	Content       string `json:"content"` // text content or image URL (first, for back-compat)
 	// ContentList carries ALL result URLs when a single generation yields
 	// multiple assets (e.g. wan2.7 组图 / n>1). Content == ContentList[0]. Empty
 	// for single-asset results; consumers should fall back to Content.
 	ContentList []string `json:"content_list,omitempty"`
+	// Original zero-based slots, including sparse previews before the first result arrives.
+	ResultIndices []int `json:"result_indices,omitempty"`
 	// AssetTemporary marks a result whose media is STILL on the provider's
 	// expiring upstream URL (staging failed → never re-hosted). Signals the
 	// frontend to run its client-side second-chance re-host unconditionally —
@@ -1338,14 +1304,7 @@ func providerSupportsCapability(c domain.ProviderConfig, serviceType string) boo
 // so the fallback loop in Generate doesn't have to duplicate it.
 func (s *Service) dispatchToVendor(ctx context.Context, c candidateChannel, req GenerateRequest) (*GenerateResult, error) {
 	if req.UpstreamTaskID != "" {
-		// Never send a paid-task recovery through a new adapter or channel.
-		if c.cfg == nil || c.cfg.ID != req.UpstreamProviderID || isTSProvider(c.cfg) || !isHopBaseProvider(c.cfg, c.baseURL) {
-			return nil, apperror.New(apperror.CodeInvalidInput, "原视频任务渠道已变更，请恢复原渠道后查询任务，避免重复生成")
-		}
-		if req.ServiceType == "image" && req.Model == hopBaseMidjourneyModel {
-			return s.pollHopBaseMidjourneyTask(ctx, c.baseURL, c.apiKey, req.UpstreamTaskID)
-		}
-		return s.pollHopBaseVideoTask(ctx, c.baseURL, c.apiKey, req.UpstreamTaskID)
+		return s.resumeProviderTask(ctx, c, req)
 	}
 	// NewAPI gateway fast path. When configured at boot, text generation
 	// bypasses the per-provider direct call and goes through the unified
@@ -1423,7 +1382,10 @@ func (s *Service) StreamText(ctx context.Context, req GenerateRequest, onDelta f
 		baseURL = s.newAPI.baseURL
 		token = s.newAPI.token
 	}
-	return streamChatCompletions(ctx, baseURL, token, req.Model, req.Prompt, req.ReferenceImages, onDelta)
+	started := time.Now()
+	text, err := streamChatCompletions(ctx, baseURL, token, req.Model, req.Prompt, req.ReferenceImages, onDelta)
+	stagetiming.Observe("model_generation", time.Since(started), err)
+	return text, err
 }
 
 func (s *Service) generateTextViaNewAPI(ctx context.Context, req GenerateRequest) (*GenerateResult, error) {
@@ -1522,62 +1484,8 @@ func (s *Service) persistGeneratedAssetForResult(ctx context.Context, req Genera
 		return out, fmt.Errorf("asset persistence failed: Midjourney requires all 4 generated images, got %d", len(result.ContentList))
 	}
 
-	// Multi-asset results (wan2.7 组图 / n>1): re-host EVERY asset, not just the
-	// first — provider URLs expire in ~24h, so any entry left un-rehosted rots.
-	// Ordinary batches may drop an invalid secondary entry. Midjourney's paid
-	// group requires all four entries to be saved before reporting success.
-	// Object-store failures still retain readable local copies for every entry.
 	if len(result.ContentList) > 1 {
-		persisted := make([]string, 0, len(result.ContentList))
-		for i, raw := range result.ContentList {
-			u := strings.TrimSpace(raw)
-			if u == "" {
-				if strictBatch {
-					return out, fmt.Errorf("asset persistence failed: Midjourney image %d/4 is missing", i+1)
-				}
-				continue
-			}
-			staged, err := StageRemoteAssetWithProviderAuth(ctx, u, c.baseURL, c.apiKey)
-			if err != nil {
-				out.cacheHit = false
-				if i == 0 || strictBatch {
-					return out, fmt.Errorf("asset persistence failed: generated media could not be fetched: %w", err)
-				}
-				log.Printf("[modelcatalog] WARNING asset staging failed for log %s entry %d/%d; dropping invalid secondary result: %v", req.GenerationLogID, i+1, len(result.ContentList), err)
-				continue
-			}
-			if err := validateGeneratedAsset(staged, req.ServiceType); err != nil {
-				out.cacheHit = false
-				if i == 0 || strictBatch {
-					return out, fmt.Errorf("asset persistence failed: provider result is not valid %s media: %w", req.ServiceType, err)
-				}
-				log.Printf("[modelcatalog] WARNING invalid secondary media for log %s entry %d/%d; dropping result: %v", req.GenerationLogID, i+1, len(result.ContentList), err)
-				continue
-			}
-			if staged.LocalPath == "" {
-				persisted = append(persisted, staged.StagingURL)
-				continue
-			}
-			cachedURL, perr := PromoteStagedAssetToStore(ctx, staged)
-			if perr != nil {
-				out.cacheHit = false
-				persisted = append(persisted, staged.StagingURL)
-				log.Printf("[modelcatalog] WARNING COS promotion failed for log %s entry %d/%d; serving staged copy: %v", req.GenerationLogID, i+1, len(result.ContentList), perr)
-				continue
-			}
-			persisted = append(persisted, cachedURL)
-		}
-		if len(persisted) == 0 {
-			return out, fmt.Errorf("asset persistence failed: provider returned no readable media")
-		}
-		result.ContentList = persisted
-		// Keep Content in lockstep with the (possibly re-hosted) first entry so
-		// single-value consumers never see a URL the list no longer contains.
-		result.Content = result.ContentList[0]
-		if !out.cacheHit {
-			s.markGenerationAssetTemporary(req.GenerationLogID, nil)
-		}
-		return out, nil
+		return s.persistBatch(ctx, req, result, startedAt, c, strictBatch)
 	}
 	// Single-asset result: drop any 1-element ContentList so it can't drift out
 	// of sync with Content when the single-asset path below rewrites it.
@@ -1590,6 +1498,9 @@ func (s *Service) persistGeneratedAssetForResult(ctx context.Context, req Genera
 		return out, fmt.Errorf("asset persistence failed: generated media could not be fetched: %w", err)
 	}
 	if err := validateGeneratedAsset(staged, req.ServiceType); err != nil {
+		if staged.LocalPath != "" {
+			_ = os.Remove(staged.LocalPath)
+		}
 		out.cacheHit = false
 		return out, fmt.Errorf("asset persistence failed: provider result is not valid %s media: %w", req.ServiceType, err)
 	}
@@ -1611,35 +1522,44 @@ func (s *Service) persistGeneratedAssetForResult(ctx context.Context, req Genera
 	// configured store in the background. Callers without durable queue wiring
 	// (notably CLI/unit-test paths) retain the synchronous promotion fallback.
 	if s.repo != nil && s.assetQueue != nil && req.GenerationLogID != "" {
-		return s.queueStagedAssetPersistence(ctx, req, result, startedAt, staged, nil)
+		return s.queueStagedAssetPersistence(ctx, req, result, startedAt, staged)
 	}
-	cachedURL, err := PromoteStagedAssetToStore(ctx, staged)
+	cachedURL, err := uploadStagedAsset(ctx, staged)
 	if err == nil {
+		if cachedURL != staged.StagingURL {
+			result.promotedPaths = append(result.promotedPaths, staged.LocalPath)
+		}
 		result.Content = cachedURL
 		return out, nil
 	}
-	return s.queueStagedAssetPersistence(ctx, req, result, startedAt, staged, err)
+	// Without a queue, finish with the validated local copy. An unowned
+	// persisting row would otherwise leave clients polling forever.
+	result.Content = staged.StagingURL
+	out.cacheHit = false
+	log.Printf("[modelcatalog] local fallback for %s after promotion failure: %v", req.GenerationLogID, err)
+	return out, nil
 }
 
 // queueStagedAssetPersistence exposes the already-readable local staging URL
 // while object-store promotion continues asynchronously. The generation stays
 // in "persisting" so the recovery poller remains attached and can replace the
 // local URL with the final OSS/COS URL when the background worker succeeds.
-func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateRequest, result *GenerateResult, startedAt time.Time, staged StagedAsset, promotionErr error) (generatedAssetPersistenceOutcome, error) {
-	out := generatedAssetPersistenceOutcome{cacheHit: false, pending: true}
+func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateRequest, result *GenerateResult, startedAt time.Time, staged StagedAsset) (generatedAssetPersistenceOutcome, error) {
+	out := generatedAssetPersistenceOutcome{}
 	result.Content = staged.StagingURL
 	duration := time.Since(startedAt)
 	if s.repo != nil && req.GenerationLogID != "" {
 		if perr := s.repo.MarkGenerationLogPersisting(ctx, req.GenerationLogID, staged, int32(duration.Milliseconds())); perr != nil {
 			return out, fmt.Errorf("asset persistence failed: generated media staged locally but persisting status could not be saved: %w", perr)
 		}
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(req.GenerationLogID))
-		}
 	}
+	out.pending = true
 	s.publishTaskEventWithStatus(req, result, nil, duration, "persisting")
 	if s.assetQueue != nil && req.GenerationLogID != "" {
-		_, qerr := s.assetQueue.EnqueueAssetPersist(context.Background(), AssetPersistPayload{
+		enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, qerr := s.assetQueue.EnqueueAssetPersist(enqueueCtx, AssetPersistPayload{
+			ProjectID:   req.ProjectID,
 			LogID:       req.GenerationLogID,
 			UserID:      req.UserID,
 			NodeID:      req.NodeID,
@@ -1652,11 +1572,6 @@ func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateR
 		if qerr != nil {
 			log.Printf("[modelcatalog] WARNING asset persist enqueue failed for log %s; staged file retained: %v", req.GenerationLogID, qerr)
 		}
-	}
-	if promotionErr != nil {
-		log.Printf("[modelcatalog] asset staged for log %s but object-store promotion failed; queued background persist: %v", req.GenerationLogID, promotionErr)
-	} else {
-		log.Printf("[modelcatalog] asset staged for log %s; queued non-blocking object-store promotion", req.GenerationLogID)
 	}
 	return out, nil
 }
@@ -1692,11 +1607,7 @@ func isTemporaryGeneratedAssetURL(rawURL string) bool {
 func (s *Service) Generate(callerCtx context.Context, req GenerateRequest) (*GenerateResult, error) {
 	candidates, err := s.buildCandidates(req)
 	if err != nil {
-		// No provider → terminal before any work. Guard the transition so the
-		// reaper can't also refund this same (still-'pending') row later.
-		if s.persistTerminalFailure(req.GenerationLogID, publicTaskErrorMessage(err), 0) {
-			s.RefundCredits(context.Background(), req.UserID, req.ProjectID, req.CreditScope, req.CreditCost, "refund: no provider "+req.GenerationLogID)
-		}
+		s.FinalizeFailure(req, err, 0)
 		return nil, err
 	}
 
@@ -1748,19 +1659,17 @@ func (s *Service) Generate(callerCtx context.Context, req GenerateRequest) (*Gen
 		}
 		// Legacy inline path runs once (no Asynq retry), so any error here is
 		// terminal. Route the failure through the guarded transition so the
-		// refund fires exactly once (the reaper may also try if our write was
-		// lost); the success path keeps the unconditional outcome write.
+		// refund fires exactly once even if the reaper races a late success.
 		if runErr != nil {
-			if s.persistTerminalFailure(req.GenerationLogID, publicTaskErrorMessage(runErr), duration) {
-				s.publishTaskEvent(req, nil, runErr, duration)
-				s.RefundCredits(context.Background(), req.UserID, req.ProjectID, req.CreditScope, req.CreditCost, "refund: generation failed "+req.GenerationLogID)
-			}
+			s.FinalizeFailure(req, runErr, duration)
 		} else if perr := s.persistGenerationOutcome(req.GenerationLogID, result, nil, duration, cacheHit); perr == nil {
 			s.publishTaskEvent(req, result, nil, duration)
 		} else if isMidjourneyFixedBatchRequest(req) {
 			// The legacy caller must not see success if the four-result record
 			// could not be saved. Keep the upstream checkpoint and staged files.
 			runErr = ErrMidjourneyResultPersistence
+		} else {
+			runErr = apperror.New(apperror.CodeUpstreamUnavailable, "生成结果尚未完成结算，请稍后在任务列表核对，避免重复提交")
 		}
 
 		doneCh <- genResult{result: result, err: runErr}
@@ -1828,17 +1737,6 @@ func (s *Service) GenerateInline(ctx context.Context, req GenerateRequest) (*Gen
 	if assetOutcome.pending {
 		return result, nil
 	}
-	if false && result != nil && result.Type == "url" && result.Content != "" {
-		if cachedURL, cacheErr := PersistRemoteAsset(ctx, result.Content); cacheErr == nil {
-			result.Content = cachedURL
-		} else {
-			// F9: caching failed — we're keeping the provider's signed URL,
-			// which will 404 once it expires. Record cache_hit=false and log
-			// loudly so this asset rot is queryable + visible to ops.
-			cacheHit = false
-			log.Printf("[modelcatalog] WARNING asset cache failed for log %s, keeping ephemeral URL (may expire): %v", req.GenerationLogID, cacheErr)
-		}
-	}
 	duration := time.Since(startedAt)
 	// Gate the SSE push on a durable write (F8): if the DB write fails after
 	// a retry, don't publish 'success' — the recovery poller will reconcile
@@ -1859,26 +1757,13 @@ func (s *Service) GenerateInline(ctx context.Context, req GenerateRequest) (*Gen
 // exhausted. Keeping this out of GenerateInline lets transient failures be
 // retried silently without flashing the node to 'error' first.
 func (s *Service) FinalizeFailure(req GenerateRequest, err error, duration time.Duration) {
-	// Guard-transition the row to 'error'. We publish SSE and refund ONLY when
-	// this call actually performed the transition. If the reaper (or any other
-	// terminal path) already finalized this row, the guarded UPDATE is a no-op
-	// and we skip the refund — closing the worker-vs-reaper double-refund.
+	// The repository settles failure and refund in one guarded transaction.
+	// Publish only after it commits. Never refund again in the service.
 	if s.persistTerminalFailure(req.GenerationLogID, publicTaskErrorMessage(err), duration) {
 		s.publishTaskEvent(req, nil, err, duration)
-		s.RefundCredits(context.Background(), req.UserID, req.ProjectID, req.CreditScope, req.CreditCost, "refund: generation failed "+req.GenerationLogID)
 	}
 }
 
-// persistTerminalFailure writes a guarded terminal-failure outcome and reports
-// whether THIS call transitioned the row from an active state to 'error'. The
-// status-guarded UPDATE is a no-op when the row is already terminal, so a
-// refund gated on the returned bool fires exactly once even when several
-// failure paths (the worker's FinalizeFailure and the reaper) race on the same
-// task. Returns true when no persistence is wired (logID=="" / no repo) so
-// legacy and unit-test refund behavior is preserved. On a persistent write
-// error it returns false: we don't know whether we own the transition, so we
-// decline the refund and let the reaper's guarded path own it later — never
-// double-refunding.
 func (s *Service) persistTerminalFailure(logID, errMsg string, duration time.Duration) bool {
 	if logID == "" || s.repo == nil {
 		return true
@@ -1886,9 +1771,6 @@ func (s *Service) persistTerminalFailure(logID, errMsg string, duration time.Dur
 	for attempt := 1; attempt <= 2; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		transitioned, err := s.repo.MarkGenerationLogFailed(ctx, logID, errMsg, int32(duration.Milliseconds()))
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(logID))
-		}
 		cancel()
 		if err == nil {
 			return transitioned
@@ -1896,40 +1778,6 @@ func (s *Service) persistTerminalFailure(logID, errMsg string, duration time.Dur
 		log.Printf("[modelcatalog] mark-failed write failed for log %s (attempt %d/2): %v", logID, attempt, err)
 	}
 	return false
-}
-
-func (s *Service) PromoteStagedAssetForLog(ctx context.Context, p AssetPersistPayload) error {
-	if p.LogID == "" {
-		return fmt.Errorf("missing generation log id")
-	}
-	staged := StagedAsset{
-		LocalPath:   p.StagingPath,
-		StagingURL:  p.StagingURL,
-		COSKey:      p.COSKey,
-		ContentType: p.ContentType,
-	}
-	cosURL, err := PromoteStagedAssetToStore(ctx, staged)
-	if err != nil {
-		if s.repo != nil {
-			_ = s.repo.MarkGenerationLogAssetFailed(context.Background(), p.LogID, "persisting", err.Error())
-		}
-		return err
-	}
-	if s.repo != nil {
-		if err := s.repo.MarkGenerationLogAssetReady(ctx, p.LogID, cosURL, 0); err != nil {
-			return err
-		}
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(p.LogID))
-		}
-	}
-	s.publishTaskEvent(GenerateRequest{
-		GenerationLogID: p.LogID,
-		UserID:          p.UserID,
-		NodeID:          p.NodeID,
-		ServiceType:     p.ServiceType,
-	}, &GenerateResult{Type: "url", Content: cosURL}, nil, 0)
-	return nil
 }
 
 // reaperFloor is the smallest per-type runtime budget; the reaper's DB
@@ -2012,18 +1860,14 @@ func (s *Service) ReapStaleGenerations(ctx context.Context) (int, error) {
 			continue // task finished between SELECT and UPDATE — leave it
 		}
 		reaped++
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(row.ID))
-		}
 		// Notify the UI so the node flips from spinning to error.
 		s.publishTaskEvent(GenerateRequest{
 			GenerationLogID: row.ID,
 			UserID:          row.UserID,
 			NodeID:          row.NodeID,
+			ProjectID:       row.ProjectID,
 			ServiceType:     row.ServiceType,
 		}, nil, errors.New(msg), age)
-		// Refund the credits reserved for this abandoned task.
-		s.RefundCredits(ctx, row.UserID, row.ProjectID, row.CreditScope, row.CreditCost, "refund: task reaped "+row.ID)
 	}
 	if reaped > 0 {
 		log.Printf("[modelcatalog] reaper marked %d stale generation(s) as error", reaped)
@@ -2069,6 +1913,7 @@ func (s *Service) runCandidateLoop(ctx context.Context, candidates []candidateCh
 	})
 	started := time.Now()
 	result, err := s.dispatchToVendor(ctx, c, req)
+	stagetiming.Observe("model_generation", time.Since(started), err)
 	duration := int(time.Since(started).Milliseconds())
 	s.recordChannelOutcome(ctx, req, c, int(connectionAttempt.Load()), err, duration)
 	return result, err
@@ -2087,6 +1932,7 @@ func (s *Service) runCandidateLoop(ctx context.Context, candidates []candidateCh
 // both attempts fail.
 func (s *Service) persistGenerationOutcome(logID string, result *GenerateResult, err error, duration time.Duration, cacheHit bool) error {
 	if logID == "" || s.repo == nil {
+		result.releaseStaging()
 		return nil
 	}
 
@@ -2117,11 +1963,11 @@ func (s *Service) persistGenerationOutcome(logID string, result *GenerateResult,
 		if writeErr == nil {
 			writeErr = s.repo.UpdateGenerationLogResult(ctx, logID, status, resultURL, errMsg, int32(duration.Milliseconds()), cacheHit)
 		}
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(logID))
-		}
 		cancel()
 		if writeErr == nil {
+			if err == nil {
+				result.releaseStaging()
+			}
 			return nil
 		}
 		log.Printf("[modelcatalog] persist outcome failed for log %s (attempt %d/2, status=%s): %v", logID, attempt, status, writeErr)
@@ -2145,6 +1991,7 @@ func (s *Service) publishTaskEventWithStatus(req GenerateRequest, result *Genera
 	resultURL := ""
 	assetTemporary := false
 	var resultURLs []string
+	var resultIndices []int
 	if err != nil {
 		status = "error"
 		errMsg = publicTaskErrorMessage(err)
@@ -2152,8 +1999,9 @@ func (s *Service) publishTaskEventWithStatus(req GenerateRequest, result *Genera
 		resultURL = result.Content
 		assetTemporary = result.AssetTemporary
 		if len(result.ContentList) > 1 {
-			resultURLs = result.ContentList
+			resultURLs = append([]string(nil), result.ContentList...)
 		}
+		resultIndices = append([]int(nil), result.ResultIndices...)
 	}
 	if forcedStatus != "" {
 		status = forcedStatus
@@ -2166,6 +2014,7 @@ func (s *Service) publishTaskEventWithStatus(req GenerateRequest, result *Genera
 		Status:         status,
 		ResultURL:      resultURL,
 		ResultURLs:     resultURLs,
+		ResultIndices:  resultIndices,
 		ErrorMsg:       errMsg,
 		DurationMs:     int(duration.Milliseconds()),
 		AssetTemporary: assetTemporary,

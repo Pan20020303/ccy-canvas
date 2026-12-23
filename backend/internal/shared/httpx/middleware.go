@@ -74,6 +74,9 @@ func Recoverer(next http.Handler) http.Handler {
 		recorder := &responseRecorder{ResponseWriter: w}
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				if recovered == http.ErrAbortHandler {
+					panic(recovered)
+				}
 				slog.Error("panic while serving request", "request_id", RequestIDFrom(r.Context()), "method", r.Method,
 					"route", r.URL.Path, "panic", fmt.Sprint(recovered), "stack", string(debug.Stack()))
 				if !recorder.wroteHeader {

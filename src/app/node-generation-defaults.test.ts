@@ -55,6 +55,22 @@ describe('new node generation defaults', () => {
     expect(useCanvasPreferences.getState().lastGenerationParams.video).toEqual(video);
   });
 
+  it('keeps redo during automatic backfill and invalidates it on a genuine user edit', () => {
+    add('old');
+    useStore.getState().moveNodeTo('old', { x: 20, y: 30 });
+    useStore.getState().undoCanvas();
+    const { undoStack, redoStack } = useStore.getState();
+    expect(redoStack).toHaveLength(1);
+    useStore.getState().updateNodeGenerationParams('old', { model: video.model }, { remember: false });
+    expect(useStore.getState().undoStack).toBe(undoStack);
+    expect(useStore.getState().redoStack).toBe(redoStack);
+    useStore.getState().updateNodeGenerationParams('old', { model: video.model });
+    expect(useStore.getState().undoStack).toBe(undoStack);
+    useStore.getState().updateNodeGenerationParams('old', { durationSeconds: 4 });
+    expect(useStore.getState().redoStack).toHaveLength(0);
+    expect(useStore.getState().undoStack).toHaveLength(undoStack.length + 1);
+  });
+
   it('persists choices across rebinding and isolates different accounts', () => {
     useCanvasPreferences.getState().setPreference('reuseLastGenerationParams', true);
     useCanvasPreferences.getState().rememberGenerationParams('video', video);

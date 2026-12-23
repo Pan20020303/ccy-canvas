@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  generateStream,
   getProviderModelDisplayName,
   getProviderModelPresentation,
   getEndpointPreview,
@@ -31,6 +32,21 @@ describe("provider model display names", () => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("stream billing identity", () => {
+  it("sets a request ID per submit and preserves explicit IDs for replay", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response());
+    vi.stubGlobal("fetch", fetch);
+    const body = { model: "offline", prompt: "test" };
+    await generateStream(body);
+    await generateStream(body);
+    await generateStream({ ...body, request_id: "retry-id" });
+    const ids = fetch.mock.calls.map(([, init]) => JSON.parse(init.body).request_id);
+    expect(ids[0]).toBeTruthy();
+    expect(ids[1]).not.toBe(ids[0]);
+    expect(ids[2]).toBe("retry-id");
+  });
 });
 
 describe("supportsCustomSubmitQueryEndpoints", () => {

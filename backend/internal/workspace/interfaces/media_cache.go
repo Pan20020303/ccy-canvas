@@ -280,7 +280,7 @@ func isAliyunOSSURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(u.Host), "aliyuncs.com")
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".aliyuncs.com")
 }
 
 // ossResizeURL appends an OSS image-resize pipeline (WebP, no upscaling) so the
@@ -300,7 +300,7 @@ func isTencentCOSURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(u.Host), "myqcloud.com")
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".myqcloud.com")
 }
 
 // cosResizeURL appends a Tencent COS imageMogr2 thumbnail pipeline (WebP,

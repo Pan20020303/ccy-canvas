@@ -128,49 +128,19 @@ FROM generation_logs g WHERE g.id=$1 AND g.user_id=$2 FOR UPDATE OF g`, id, user
 		return TaskCancellation{Task: row, Cancelled: reason == "already_cancelled", Reason: reason}, nil
 	}
 	var reserved struct {
-		CreditCost      *int32
-		CreditScope     string
-		CreditReserved  bool   `json:"credit_reserved"`
-		ProjectID       string `json:"project_id"`
-		LegacyProjectID string `json:"ProjectID"`
+		CreditCost     *int32
+		CreditReserved bool `json:"credit_reserved"`
 	}
 	if err := json.Unmarshal(row.Payload, &reserved); err != nil || reserved.CreditCost == nil || *reserved.CreditCost < 0 {
 		return TaskCancellation{}, errors.New("reserved task billing data is unavailable; task was not cancelled")
-	}
-	projectID := reserved.ProjectID
-	if projectID == "" {
-		projectID = reserved.LegacyProjectID
 	}
 	amount := *reserved.CreditCost
 	if amount > 0 && !reserved.CreditReserved {
 		return TaskCancellation{}, errors.New("reserved credit proof is unavailable; task was not cancelled")
 	}
 	reason := "refund: queued task cancelled " + formatTaskUUID(id)
-	if amount > 0 {
-		switch reserved.CreditScope {
-		case "personal":
-			queries := q.WithTx(tx)
-			account, err := queries.AdjustCreditBalance(ctx, AdjustCreditBalanceParams{UserID: userID, CurrentBalance: amount})
-			if err != nil {
-				return TaskCancellation{}, err
-			}
-			if err := queries.CreateCreditLedgerEntry(ctx, CreateCreditLedgerEntryParams{
-				UserID: userID, AccountID: account.ID, Type: "refund", Amount: amount,
-				BalanceAfter: account.CurrentBalance, Reason: reason,
-			}); err != nil {
-				return TaskCancellation{}, err
-			}
-		case "project":
-			var pid pgtype.UUID
-			if pid.Scan(projectID) != nil || !pid.Valid {
-				return TaskCancellation{}, errors.New("reserved project account is unavailable")
-			}
-			if err := refundCancelledProjectTask(ctx, tx, pid, userID, amount, reason); err != nil {
-				return TaskCancellation{}, err
-			}
-		default:
-			return TaskCancellation{}, errors.New("reserved credit scope is unavailable; task was not cancelled")
-		}
+	if err := settleTaskCredit(ctx, tx, id, userID, row.Payload, true, reason); err != nil {
+		return TaskCancellation{}, err
 	}
 	tag, err := tx.Exec(ctx, `UPDATE generation_logs SET status='cancelled', cancelled_at=now(), error_msg=''
 WHERE id=$1 AND user_id=$2 AND status='queued'
@@ -188,10 +158,8 @@ WHERE id=$1 AND user_id=$2 AND status='queued'
 	return TaskCancellation{Task: row, Cancelled: true, Reason: "cancelled"}, nil
 }
 
-// Mirrors credits.infrastructure.refundProject, within the SAME transaction as
-// task cancellation. The original CreditScope determines the destination even
-// if project collaboration or membership changed after reservation.
-func refundCancelledProjectTask(ctx context.Context, tx pgx.Tx, pid, uid pgtype.UUID, amount int32, reason string) error {
+// Refund the original account and member quota even if membership has changed.
+func refundProjectGeneration(ctx context.Context, tx pgx.Tx, id, pid, uid pgtype.UUID, amount int32, reason string) error {
 	var balanceAfter, usedAfter int64
 	if err := tx.QueryRow(ctx, `UPDATE project_credit_accounts SET current_balance=current_balance+$2,
 total_consumed=GREATEST(0,total_consumed-$2),updated_at=now()
@@ -206,8 +174,8 @@ ON CONFLICT (project_id,user_id) DO UPDATE SET used=GREATEST(0,project_credit_me
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO project_credit_ledger_entries
-(project_id,user_id,type,amount,balance_after,member_used_after,reason,created_by)
-VALUES ($1,$2,'refund',$3,$4,$5,$6,$2)`, pid, uid, amount, balanceAfter, usedAfter, reason)
+(project_id,user_id,type,amount,balance_after,member_used_after,reason,created_by,generation_job_id)
+VALUES ($1,$2,'refund',$3,$4,$5,$6,$2,$7)`, pid, uid, amount, balanceAfter, usedAfter, reason, id)
 	return err
 }
 
@@ -216,12 +184,14 @@ func formatTaskUUID(id pgtype.UUID) string {
 }
 
 // The worker must not call the provider unless this atomic claim succeeds.
-// Running remains claimable for existing Asynq text retries; cancellation is
-// restricted to queued tasks without an execution marker, never those retries.
-func (q *Queries) ClaimGenerationExecution(ctx context.Context, id pgtype.UUID) (bool, error) {
+// Recheck at UPDATE time so two deliveries that both read 'queued' cannot
+// both submit. A running media task may only be reclaimed for read-only polling.
+func (q *Queries) ClaimGenerationExecution(ctx context.Context, id pgtype.UUID, resume bool) (bool, error) {
 	tag, err := q.db.Exec(ctx, `UPDATE generation_logs SET status='running',
 request_payload=COALESCE(request_payload,'{}'::jsonb) || jsonb_build_object('_execution_started_at',
 COALESCE(request_payload->>'_execution_started_at',NOW()::text))
-WHERE id=$1 AND status IN ('pending','queued','running','retrying')`, id)
+WHERE id=$1 AND status IN ('pending','queued','running','retrying')
+AND (service_type = 'text' OR $2::boolean OR
+     (status IN ('pending','queued') AND COALESCE(request_payload->>'_execution_started_at','')=''))`, id, resume)
 	return tag.RowsAffected() > 0, err
 }

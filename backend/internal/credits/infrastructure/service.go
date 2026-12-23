@@ -93,92 +93,40 @@ func (s Service) applyDailyReset(ctx context.Context, queries *sqlc.Queries, uid
 	}))
 }
 
-// Reserve atomically deducts amount from the user's balance at generation
-// submit. Returns creditapp.ErrInsufficientCredits when the balance can't
-// cover it (guarded UPDATE — safe under concurrent submits, never negative).
+// Reserve requires the transaction that owns the durable task/stream.
 func (s Service) Reserve(ctx context.Context, userID, projectID string, amount int32, reason string) (string, error) {
-	if amount <= 0 {
-		return creditapp.ChargeScopePersonal, nil
+	owner, ok := sqlctx.GenerationFrom(ctx)
+	if !ok || amount <= 0 {
+		return "", errors.New("credit reserve requires a generation transaction and a positive amount")
 	}
-	if projectID != "" && s.pool != nil {
-		handled, err := s.reserveProject(ctx, userID, projectID, amount, reason)
+	if projectID != "" {
+		handled, err := s.reserveProject(ctx, owner, userID, projectID, amount, reason)
 		if handled {
 			return creditapp.ChargeScopeProject, err
 		}
 	}
-	return creditapp.ChargeScopePersonal, s.reservePersonal(ctx, userID, amount, reason)
+	return creditapp.ChargeScopePersonal, s.reservePersonal(ctx, owner, userID, amount, reason)
 }
 
-func (s Service) reservePersonal(ctx context.Context, userID string, amount int32, reason string) error {
-	queries := s.queries
-	if scopedQueries, ok := sqlctx.FromContext(ctx); ok {
-		queries = scopedQueries
-	}
+func (s Service) reservePersonal(ctx context.Context, owner sqlctx.Generation, userID string, amount int32, reason string) error {
+	queries := s.queries.WithTx(owner.Tx)
 	userUUID, err := uuid.Parse(userID)
 	if err != nil {
 		return err
 	}
 	uid := pgtype.UUID{Bytes: userUUID, Valid: true}
-	// Top up the free daily floor before checking affordability, so a user who
-	// ran dry yesterday can generate again today without hitting a 402 wall.
 	s.applyDailyReset(ctx, queries, uid)
 	row, err := queries.DeductCreditBalanceIfEnough(ctx, uid, amount)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return creditapp.ErrInsufficientCredits
-		}
-		return err
+	if errors.Is(err, pgx.ErrNoRows) {
+		return creditapp.ErrInsufficientCredits
 	}
-	// Ledger is best-effort audit; the balance deduction above is authoritative.
-	logLedgerWriteFailure("reserve", queries.CreateCreditLedgerEntry(ctx, sqlc.CreateCreditLedgerEntryParams{
-		UserID:       uid,
-		AccountID:    row.ID,
-		Type:         "reserve",
-		Amount:       amount,
-		BalanceAfter: row.CurrentBalance,
-		Reason:       reason,
-	}))
-	return nil
-}
-
-// Refund returns amount to the user's balance after a terminal generation
-// failure (reverses an earlier Reserve).
-func (s Service) Refund(ctx context.Context, userID, projectID, scope string, amount int32, reason string) error {
-	if amount <= 0 {
-		return nil
-	}
-	if scope == creditapp.ChargeScopeProject && projectID != "" && s.pool != nil {
-		return s.refundProject(ctx, userID, projectID, amount, reason)
-	}
-	return s.refundPersonal(ctx, userID, amount, reason)
-}
-
-func (s Service) refundPersonal(ctx context.Context, userID string, amount int32, reason string) error {
-	queries := s.queries
-	if scopedQueries, ok := sqlctx.FromContext(ctx); ok {
-		queries = scopedQueries
-	}
-	userUUID, err := uuid.Parse(userID)
 	if err != nil {
 		return err
 	}
-	uid := pgtype.UUID{Bytes: userUUID, Valid: true}
-	acct, err := queries.AdjustCreditBalance(ctx, sqlc.AdjustCreditBalanceParams{
-		UserID:         uid,
-		CurrentBalance: amount, // delta: + amount
-	})
-	if err != nil {
-		return err
-	}
-	logLedgerWriteFailure("refund", queries.CreateCreditLedgerEntry(ctx, sqlc.CreateCreditLedgerEntryParams{
-		UserID:       uid,
-		AccountID:    acct.ID,
-		Type:         "refund",
-		Amount:       amount,
-		BalanceAfter: acct.CurrentBalance,
-		Reason:       reason,
-	}))
-	return nil
+	_, err = owner.Tx.Exec(ctx, `INSERT INTO credit_ledger_entries
+(user_id,account_id,type,amount,balance_after,reason,generation_job_id)
+VALUES ($1,$2,'reserve',$3,$4,$5,$6)`, uid, row.ID, amount, row.CurrentBalance, reason, owner.ID)
+	return err
 }
 
 func (s Service) GetSummary(ctx context.Context, userID string) (creditapp.CreditSummary, error) {
@@ -249,7 +197,7 @@ func canManageProjectCredits(role string) bool {
 // reserveProject returns handled=false only for a private project. A
 // collaborative project always uses its project account and never silently
 // falls back to the member's personal balance.
-func (s Service) reserveProject(ctx context.Context, userID, projectID string, amount int32, reason string) (bool, error) {
+func (s Service) reserveProject(ctx context.Context, owner sqlctx.Generation, userID, projectID string, amount int32, reason string) (bool, error) {
 	uid, err := uuid.Parse(userID)
 	if err != nil {
 		return true, err
@@ -258,12 +206,12 @@ func (s Service) reserveProject(ctx context.Context, userID, projectID string, a
 	if err != nil {
 		return true, creditapp.ErrProjectCreditAccessDenied
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
+	tx := owner.Tx
+	// Hold the project stable until the reservation becomes visible. Deletion
+	// locks the same row before checking outstanding reservations.
+	if _, err = tx.Exec(ctx, "SELECT id FROM projects WHERE id=$1 FOR SHARE", pid); err != nil {
 		return true, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
 	collaborative, role, err := projectAccess(ctx, tx, pid, uid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, creditapp.ErrProjectCreditAccessDenied
@@ -272,6 +220,9 @@ func (s Service) reserveProject(ctx context.Context, userID, projectID string, a
 		return true, err
 	}
 	if !collaborative {
+		if role != "creator" {
+			return true, creditapp.ErrProjectCreditAccessDenied
+		}
 		return false, nil
 	}
 	if !canUseProjectCredits(role) {
@@ -319,58 +270,11 @@ WHERE project_id=$1 AND user_id=$2 RETURNING used`, pid, uid, amount).Scan(&used
 	}
 	if _, err = tx.Exec(ctx, `
 INSERT INTO project_credit_ledger_entries
-  (project_id,user_id,type,amount,balance_after,member_used_after,reason,created_by)
-VALUES ($1,$2,'reserve',$3,$4,$5,$6,$2)`, pid, uid, amount, balanceAfter, usedAfter, reason); err != nil {
-		return true, err
-	}
-	if err = tx.Commit(ctx); err != nil {
+  (project_id,user_id,type,amount,balance_after,member_used_after,reason,created_by,generation_job_id)
+VALUES ($1,$2,'reserve',$3,$4,$5,$6,$2,$7)`, pid, uid, amount, balanceAfter, usedAfter, reason, owner.ID); err != nil {
 		return true, err
 	}
 	return true, nil
-}
-
-func (s Service) refundProject(ctx context.Context, userID, projectID string, amount int32, reason string) error {
-	uid, err := uuid.Parse(userID)
-	if err != nil {
-		return err
-	}
-	pid, err := uuid.Parse(projectID)
-	if err != nil {
-		return err
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var balanceAfter int64
-	if err = tx.QueryRow(ctx, `
-UPDATE project_credit_accounts SET
-  current_balance=current_balance+$2,
-  total_consumed=GREATEST(0,total_consumed-$2),
-  updated_at=now()
-WHERE project_id=$1 RETURNING current_balance`, pid, amount).Scan(&balanceAfter); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `
-INSERT INTO project_credit_member_limits (project_id,user_id,used)
-VALUES ($1,$2,0)
-ON CONFLICT (project_id,user_id) DO UPDATE
-SET used=GREATEST(0, project_credit_member_limits.used-$3), updated_at=now()`, pid, uid, amount); err != nil {
-		return err
-	}
-	var usedAfter int64
-	if err = tx.QueryRow(ctx, `SELECT used FROM project_credit_member_limits WHERE project_id=$1 AND user_id=$2`, pid, uid).Scan(&usedAfter); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `
-INSERT INTO project_credit_ledger_entries
-  (project_id,user_id,type,amount,balance_after,member_used_after,reason,created_by)
-VALUES ($1,$2,'refund',$3,$4,$5,$6,$2)`, pid, uid, amount, balanceAfter, usedAfter, reason); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
 }
 
 // TransferToProject moves credits from the acting manager's personal account
@@ -800,6 +704,21 @@ WHERE id=$1 AND owner_id=$2 FOR UPDATE`, pid, actor).Scan(&owner, &projectName)
 	}
 	if err != nil {
 		return false, 0, err
+	}
+
+	// The reserve holds a share lock on projects until its receipt commits.
+	// Do not cascade-delete an account while a job can still refund into it.
+	var pending bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+SELECT 1 FROM generation_credit_reservations WHERE project_id=$1 AND scope='project' AND status IN ('reserved','review')
+UNION ALL
+SELECT 1 FROM generation_logs WHERE status IN ('queued','pending','running','retrying','persisting')
+AND request_payload->>'CreditScope'='project' AND request_payload->>'credit_reserved'='true'
+AND COALESCE(request_payload->>'project_id',request_payload->>'ProjectID')=$1::uuid::text)`, pid).Scan(&pending); err != nil {
+		return false, 0, err
+	}
+	if pending {
+		return false, 0, creditapp.ErrProjectCreditsPending
 	}
 
 	var projectBalance int64

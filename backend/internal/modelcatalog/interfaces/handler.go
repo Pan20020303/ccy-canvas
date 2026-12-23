@@ -36,20 +36,24 @@ type TaskEnqueuer interface {
 	Enqueue(ctx context.Context, p TaskGenerationPayload) (asynqTaskID string, err error)
 }
 
-type terminalFailureFinalizer interface {
-	FinalizeFailure(req application.GenerateRequest, err error, duration time.Duration)
+type enqueueFailurePublisher interface {
+	PublishEnqueueFailure(req application.GenerateRequest, err error)
 }
 
-func finalizeQueuedEnqueueFailure(finalizer terminalFailureFinalizer, req application.GenerateRequest, logID string, cause error) {
-	req.GenerationLogID = logID
-	finalizer.FinalizeFailure(req, cause, 0)
+func finalizeQueuedEnqueueFailure(q *sqlc.Queries, publisher enqueueFailurePublisher, req application.GenerateRequest, logID pgtype.UUID, cause error) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed, err := q.FailUnclaimedGeneration(ctx, logID, application.GenerationEnqueueFailure)
+	if changed && err == nil {
+		req.GenerationLogID = formatPgUUID(logID)
+		publisher.PublishEnqueueFailure(req, cause)
+	}
+	return changed, err
 }
 
 type Cache interface {
 	Get(ctx context.Context, key string, dst any) bool
 	Set(ctx context.Context, key string, value any, ttl time.Duration)
-	Delete(ctx context.Context, keys ...string)
-	DeletePattern(ctx context.Context, pattern string)
 }
 
 // TaskGenerationPayload mirrors tasks.GenerationPayload structurally.
@@ -1523,7 +1527,8 @@ type taskOutput struct {
 
 type batchTasksInput struct {
 	Body struct {
-		NodeIDs []string `json:"node_ids" doc:"List of canvas node ids to look up"`
+		ProjectID string   `json:"project_id,omitempty" doc:"Recover only jobs from this canvas"`
+		NodeIDs   []string `json:"node_ids" doc:"List of canvas node ids to look up"`
 	}
 }
 
@@ -1571,9 +1576,11 @@ func taskCacheKey(userID, id string) string {
 	return "generation_task:" + userID + ":" + id
 }
 
-func isActiveTaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "queued", "pending", "running", "retrying", "persisting":
+// Only terminal states are immutable. Active states (including staging URLs)
+// always come from Postgres so polling never masks a just-committed result.
+func isCacheableTaskStatus(status string) bool {
+	switch status {
+	case "success", "error", "cancelled", "dead":
 		return true
 	default:
 		return false
@@ -1581,50 +1588,40 @@ func isActiveTaskStatus(status string) bool {
 }
 
 func (h *Handler) getTaskByID(ctx context.Context, input *getTaskByIDInput) (*taskOutput, error) {
-	if h.q == nil {
-		return nil, huma.Error500InternalServerError("Database unavailable")
-	}
-	var userID pgtype.UUID
-	var userIDStr string
-	if claims, ok := authn.ClaimsFromContext(ctx); ok {
-		userIDStr = claims.UserID
-		_ = userID.Scan(claims.UserID)
-	}
-	if !userID.Valid {
-		return nil, huma.Error401Unauthorized("Authentication required")
-	}
-	if h.cache != nil {
-		var cached TaskItem
-		if h.cache.Get(ctx, taskCacheKey(userIDStr, input.ID), &cached) {
-			if !isActiveTaskStatus(cached.Status) {
-				out := &taskOutput{}
-				out.Body.Data = cached
-				out.Body.RequestID = httpx.RequestIDFrom(ctx)
-				return out, nil
-			}
-		}
+	userID, err := taskControlUser(ctx)
+	if err != nil {
+		return nil, err
 	}
 	var taskID pgtype.UUID
-	if err := taskID.Scan(input.ID); err != nil {
+	if taskID.Scan(input.ID) != nil || !taskID.Valid {
 		return nil, huma.Error400BadRequest("Invalid task id")
 	}
-	row, err := h.q.GetTaskControlForUser(ctx, taskID, userID)
+	q := h.taskControlStore()
+	if q == nil {
+		return nil, huma.Error500InternalServerError("Database unavailable")
+	}
+	id := formatPgUUID(taskID)
+	key := taskCacheKey(formatPgUUID(userID), id)
+	out := &taskOutput{}
+	out.Body.RequestID = httpx.RequestIDFrom(ctx)
+	if h.cache != nil {
+		var cached TaskItem
+		if h.cache.Get(ctx, key, &cached) && cached.ID == id && isCacheableTaskStatus(cached.Status) {
+			out.Body.Data = cached
+			return out, nil
+		}
+	}
+	row, err := q.GetTaskControlForUser(ctx, taskID, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, huma.Error404NotFound("Task not found")
 	}
 	if err != nil {
 		return nil, huma.Error503ServiceUnavailable("Task status temporarily unavailable")
 	}
-	out := &taskOutput{}
 	out.Body.Data = controlTaskItem(row)
-	if h.cache != nil {
-		if isActiveTaskStatus(out.Body.Data.Status) {
-			h.cache.Set(ctx, taskCacheKey(userIDStr, input.ID), out.Body.Data, 2*time.Second)
-		} else {
-			h.cache.Set(ctx, taskCacheKey(userIDStr, input.ID), out.Body.Data, 5*time.Minute)
-		}
+	if h.cache != nil && isCacheableTaskStatus(out.Body.Data.Status) {
+		h.cache.Set(ctx, key, out.Body.Data, 5*time.Minute)
 	}
-	out.Body.RequestID = httpx.RequestIDFrom(ctx)
 	return out, nil
 }
 
@@ -1752,16 +1749,20 @@ func (h *Handler) batchTasksByNodeIDs(ctx context.Context, input *batchTasksInpu
 	if len(ids) > 200 {
 		ids = ids[:200]
 	}
+	projectID := strings.TrimSpace(input.Body.ProjectID)
 	rows, err := h.q.GetLatestGenerationLogsForUserNodes(ctx, sqlc.GetLatestGenerationLogsForUserNodesParams{
-		UserID:  userID,
-		NodeIDs: ids,
+		UserID:    userID,
+		NodeIDs:   ids,
+		ProjectID: projectID,
 	})
 	if err != nil {
 		return nil, huma.Error500InternalServerError(err.Error())
 	}
 	out.Body.Data = make([]TaskItem, 0, len(rows))
 	for _, row := range rows {
-		out.Body.Data = append(out.Body.Data, toTaskItem(row))
+		item := toTaskItem(row)
+		item.ProjectID = projectID
+		out.Body.Data = append(out.Body.Data, item)
 	}
 	return out, nil
 }
@@ -1831,50 +1832,23 @@ func (h *Handler) generate(ctx context.Context, input *generateInput) (*generate
 		RequestID:        input.Body.RequestID,
 	}
 
-	// ─── Pre-reserve idempotency fast-path (P0-5) ──────────────────
-	// If the client sent a request_id we already have a row for, return that
-	// task BEFORE reserving credits. The old order (reserve → INSERT → detect
-	// conflict → refund) let a double-click reserve twice and depended on a
-	// best-effort refund; checking first means the common duplicate never
-	// touches the balance at all. The ON CONFLICT insert below stays as the
-	// race-proof backstop for truly concurrent duplicates.
+	// Do not reserve credits for ordinary retries. A second check under a
+	// PostgreSQL transaction lock handles races between API replicas.
+	var submission sqlc.GenerationSubmission
 	if h.q != nil {
-		if cid := strings.TrimSpace(req.RequestID); cid != "" {
-			if parsedReqID, perr := uuid.Parse(cid); perr == nil {
-				var pgReqID pgtype.UUID
-				_ = pgReqID.Scan(parsedReqID.String())
-				if existing, derr := h.q.GetGenerationLogByRequestID(ctx, pgReqID); derr == nil {
-					out := &generateOutput{}
-					out.Body.Data.GenerateResult = application.GenerateResult{Type: "queued", Content: ""}
-					out.Body.Data.TaskID = formatPgUUID(existing.ID)
-					out.Body.RequestID = httpx.RequestIDFrom(ctx)
-					return out, nil
-				}
-			}
+		var err error
+		submission, err = newGenerationSubmission(userID, req)
+		if err != nil {
+			return nil, huma.Error400BadRequest("无效的生成参数")
 		}
-	}
-
-	// ─── Node-level in-flight dedup ────────────────────────────────
-	// 「提交后一段时间没返回,就重发一条一样的」→ 双扣。图片/视频走异步队列,前端每次
-	// 提交都生成新的随机 request_id(只为去重 apiClient 自身的 HTTP 重试),所以上面的
-	// request_id 快路挡不住用户手动重发。这里按内容兜底:同一用户、同一节点、同一模型、
-	// 同一提示词若已有在途任务(pending/queued/running/retrying),直接返回它、不再
-	// reserve/扣费。只匹配「完全相同的请求」——改了提示词或换了模型即视为新生成,
-	// 不误挡 re-roll(重掷)。node_id 为空(无画布上下文)时跳过。
-	if h.q != nil && strings.TrimSpace(input.Body.NodeId) != "" {
-		if existing, derr := h.q.GetInflightGenerationLogByNode(ctx, sqlc.GetInflightGenerationLogByNodeParams{
-			UserID:      userID,
-			NodeID:      input.Body.NodeId,
-			ServiceType: input.Body.ServiceType,
-			Model:       input.Body.Model,
-			Prompt:      input.Body.Prompt,
-		}); derr == nil {
-			out := &generateOutput{}
-			out.Body.Data.GenerateResult = application.GenerateResult{Type: "queued", Content: ""}
-			out.Body.Data.TaskID = formatPgUUID(existing.ID)
-			out.Body.RequestID = httpx.RequestIDFrom(ctx)
-			return out, nil
+		existing, err := h.q.FindGenerationReplay(ctx, submission)
+		if err != nil {
+			return nil, generationSubmissionError(err)
 		}
+		if existing.Valid {
+			return queuedGenerationResponse(ctx, existing), nil
+		}
+		req.RequestID = formatPgUUID(submission.RequestID)
 	}
 
 	// Provider-specific local checks must precede any credit reservation,
@@ -1883,120 +1857,45 @@ func (h *Handler) generate(ctx context.Context, input *generateInput) (*generate
 		return nil, toHTTPError(err)
 	}
 
-	// ─── Per-generation credit reserve ─────────────────────────────
-	// Resolve the per-model price and reserve it up-front so we can hard
-	// block (402) before doing any work. A terminal failure later refunds
-	// it (service / worker / reaper); a success keeps it. No-op when credit
-	// charging isn't wired or the model costs 0.
-	cost := h.svc.ResolveGenerationCost(req)
-	if cost > 0 {
-		reason := "reserve: " + input.Body.ServiceType + " " + input.Body.Model + " node=" + input.Body.NodeId
-		scope, rerr := h.svc.ReserveCredits(ctx, userIDStr, req.ProjectID, cost, reason)
-		if rerr != nil {
-			if errors.Is(rerr, application.ErrInsufficientCredits) {
-				return nil, huma.Error402PaymentRequired("积分不足，请充值或开通会员后重试")
-			}
-			if errors.Is(rerr, application.ErrInsufficientProjectCredits) {
-				return nil, huma.Error402PaymentRequired("项目积分不足，请联系画布管理员划转积分")
-			}
-			if errors.Is(rerr, application.ErrMemberQuotaExceeded) {
-				return nil, huma.Error402PaymentRequired("你的项目积分额度已用完，请联系画布管理员调整额度")
-			}
-			if errors.Is(rerr, application.ErrProjectCreditAccessDenied) {
-				return nil, huma.Error403Forbidden("无权使用该协作项目的积分")
-			}
-			return nil, huma.Error500InternalServerError("Failed to reserve credits: " + rerr.Error())
+	cost, err := h.svc.QuoteGeneration(&req)
+	if err != nil {
+		return nil, toHTTPError(err)
+	}
+	charge := generationCharge(h.svc, req, cost)
+	if charge.Amount > 0 && (h.q == nil || !userID.Valid) {
+		return nil, huma.Error503ServiceUnavailable("生成计费暂时不可用")
+	}
+
+	queued := h.tasks != nil && h.tasks.Enabled() && h.q != nil
+	if !queued {
+		select {
+		case h.generateLimiter <- struct{}{}:
+			defer func() { <-h.generateLimiter }()
+		case <-ctx.Done():
+			return nil, huma.Error408RequestTimeout("Request canceled while waiting for a generation slot")
 		}
-		req.CreditCost = cost
-		req.CreditScope = scope
-		req.CreditReserved = h.svc.CreditChargingEnabled()
 	}
 
-	// ─── Asynq durable path ────────────────────────────────────────
-	// When the task queue is wired up (REDIS_ADDR set + tasks worker
-	// running), we persist the full request and enqueue. The handler
-	// returns 'queued' immediately; the worker picks up and writes
-	// the outcome. Survives backend restart.
-	if h.tasks != nil && h.tasks.Enabled() && h.q != nil {
-		// enqueueGeneration owns failure settlement. Once a queued row exists,
-		// it uses FinalizeFailure's guarded DB transition so concurrent retries
-		// can never refund the same reserve twice.
-		return h.enqueueGeneration(ctx, userID, userIDStr, req, input)
-	}
-
-	// ─── Legacy inline path ────────────────────────────────────────
-	// Concurrency cap: wait for a slot in the limiter; abort if client cancels.
-	// Only applied to the inline path — Asynq has its own bounded worker pool.
-	select {
-	case h.generateLimiter <- struct{}{}:
-		defer func() { <-h.generateLimiter }()
-	case <-ctx.Done():
-		// Never started → return the reserve.
-		h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: canceled before slot")
-		return nil, huma.Error408RequestTimeout("Request canceled while waiting for a generation slot")
-	}
-
-	// Best-effort: write a 'pending' log row before invoking the provider.
-	// The service goroutine will flip this row to success/error when the
-	// upstream task finishes (which may be after this handler has already
-	// returned to the client).
-	//
-	// P0-5: when the client sent a request_id, the insert is IDEMPOTENT
-	// (ON CONFLICT request_id DO NOTHING) — the inline path previously had no
-	// dedup at all, so a double-click ran (and charged) two generations.
+	// Both paths persist project, billing and recovery metadata. A duplicate
+	// only returns the existing task; the insert winner owns execution.
 	var logID pgtype.UUID
 	if h.q != nil {
-		var pgReqID pgtype.UUID
-		if cid := strings.TrimSpace(req.RequestID); cid != "" {
-			if parsedReqID, perr := uuid.Parse(cid); perr == nil {
-				_ = pgReqID.Scan(parsedReqID.String())
-			}
+		payload, err := json.Marshal(req)
+		var created bool
+		if err == nil {
+			logID, created, err = h.q.CreateGenerationOnce(ctx, submission, payload, queued, charge)
 		}
-		if pgReqID.Valid {
-			logRow, lerr := h.q.InsertGenerationLogPendingIdempotent(ctx, sqlc.InsertGenerationLogQueuedParams{
-				UserID:      userID,
-				NodeID:      input.Body.NodeId,
-				ServiceType: input.Body.ServiceType,
-				Model:       input.Body.Model,
-				Prompt:      input.Body.Prompt,
-				RequestID:   pgReqID,
-			})
-			if lerr == nil {
-				logID = logRow.ID
-			} else if errors.Is(lerr, pgx.ErrNoRows) {
-				// Duplicate submit lost the race: reuse the winner's task and
-				// return the duplicate's reserve.
-				if existing, derr := h.q.GetGenerationLogByRequestID(ctx, pgReqID); derr == nil {
-					if req.CreditCost > 0 {
-						h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: idempotent replay (inline duplicate)")
-					}
-					out := &generateOutput{}
-					out.Body.Data.GenerateResult = application.GenerateResult{Type: "queued", Content: ""}
-					out.Body.Data.TaskID = formatPgUUID(existing.ID)
-					out.Body.RequestID = httpx.RequestIDFrom(ctx)
-					return out, nil
-				}
-			}
-		} else if logRow, lerr := h.q.InsertGenerationLog(ctx, sqlc.InsertGenerationLogParams{
-			UserID:      userID,
-			NodeID:      input.Body.NodeId,
-			ServiceType: input.Body.ServiceType,
-			Model:       input.Body.Model,
-			Prompt:      input.Body.Prompt,
-			Status:      "pending",
-			ResultUrl:   "",
-			ErrorMsg:    "",
-			DurationMs:  0,
-		}); lerr == nil {
-			logID = logRow.ID
+		if err != nil {
+			return nil, generationSubmissionError(err)
+		}
+		if !created {
+			return queuedGenerationResponse(ctx, logID), nil
+		}
+		req.GenerationLogID = formatPgUUID(logID)
+		if queued {
+			return h.enqueueGeneration(ctx, logID, req)
 		}
 	}
-
-	var logIDStr string
-	if logID.Valid {
-		logIDStr = formatPgUUID(logID)
-	}
-	req.GenerationLogID = logIDStr
 	result, err := h.svc.Generate(ctx, req)
 
 	// NOTE: writing the final outcome to generation_logs is now owned by the
@@ -2018,130 +1917,35 @@ func (h *Handler) generate(ctx context.Context, input *generateInput) (*generate
 	return out, nil
 }
 
-// enqueueGeneration is the Asynq path of generate(). Steps:
-//
-//  1. Generate a server-side request_id UUID (frontend-supplied
-//     request_id support comes in P6).
-//  2. Marshal the GenerateRequest into JSONB and INSERT a 'queued' row.
-//  3. Enqueue an Asynq task carrying the log_id + request_id + a small
-//     routing header. The worker re-hydrates the full request from DB.
-//  4. Return {task_id: log_id} immediately. The frontend's existing
-//     polling/SSE machinery resumes from there — no client changes
-//     required for this phase.
-//
-// On any failure during the enqueue (DB write, Redis push) we surface
-// it as a 5xx; we deliberately don't fall back to the inline path here.
-// The inline path skipping its DB write would be silent data loss.
-func (h *Handler) enqueueGeneration(
-	ctx context.Context,
-	userID pgtype.UUID,
-	userIDStr string,
-	req application.GenerateRequest,
-	input *generateInput,
-) (*generateOutput, error) {
-	// 1. request_id — prefer the client-supplied idempotency key (F6) so a
-	// retried POST / double-click collapses to one task. Fall back to a
-	// server-generated UUID when the client didn't send one (or sent a
-	// malformed value) so older clients keep working.
-	reqID := uuid.New()
-	if cid := strings.TrimSpace(req.RequestID); cid != "" {
-		if parsed, perr := uuid.Parse(cid); perr == nil {
-			reqID = parsed
-		}
-	}
-	var pgReqID pgtype.UUID
-	_ = pgReqID.Scan(reqID.String())
-
-	// 2. Persist queued row with full request payload.
-	payload, err := json.Marshal(req)
-	if err != nil {
-		h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: failed to encode queued task")
-		return nil, huma.Error500InternalServerError("Failed to encode generation request: " + err.Error())
-	}
-	row, err := h.q.InsertGenerationLogQueued(ctx, sqlc.InsertGenerationLogQueuedParams{
-		UserID:         userID,
-		NodeID:         input.Body.NodeId,
-		ServiceType:    input.Body.ServiceType,
-		Model:          input.Body.Model,
-		Prompt:         input.Body.Prompt,
-		RequestID:      pgReqID,
-		RequestPayload: payload,
-	})
-	if err != nil {
-		// Idempotency replay: if the same request_id raced in, return
-		// the existing row instead of a duplicate. (Server-generated
-		// UUIDs collide ~never, so this is defense-in-depth for P6.)
-		if errors.Is(err, pgx.ErrNoRows) {
-			row, err = h.q.GetGenerationLogByRequestID(ctx, pgReqID)
-			// Idempotent replay: the winner owns enqueueing this task. Refund
-			// only this duplicate call's reserve and return the existing task
-			// immediately instead of racing a second Redis enqueue.
-			if err == nil && req.CreditCost > 0 {
-				h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: idempotent replay (duplicate request_id)")
-			}
-			if err == nil {
-				out := &generateOutput{}
-				out.Body.Data.GenerateResult = application.GenerateResult{Type: "queued", Content: ""}
-				out.Body.Data.TaskID = formatPgUUID(row.ID)
-				out.Body.RequestID = httpx.RequestIDFrom(ctx)
-				return out, nil
-			}
-		}
-		if err != nil {
-			h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: failed to persist queued task")
-			return nil, huma.Error500InternalServerError("Failed to persist queued task: " + err.Error())
-		}
-	}
-	logIDStr := formatPgUUID(row.ID)
-
-	// 3. Hand off to Asynq.
+// enqueueGeneration is called exactly once by the transaction winner.
+func (h *Handler) enqueueGeneration(ctx context.Context, logID pgtype.UUID, req application.GenerateRequest) (*generateOutput, error) {
+	logIDStr := req.GenerationLogID
 	asynqTaskID, err := h.tasks.Enqueue(ctx, TaskGenerationPayload{
 		LogID:       logIDStr,
-		RequestID:   reqID.String(),
-		UserID:      userIDStr,
-		ServiceType: input.Body.ServiceType,
-		Model:       input.Body.Model,
-		NodeID:      input.Body.NodeId,
+		RequestID:   req.RequestID,
+		UserID:      req.UserID,
+		ServiceType: req.ServiceType,
+		Model:       req.Model,
+		NodeID:      req.NodeID,
 	})
 	if err != nil {
 		// The DB row already exists, so settle through the guarded terminal
 		// transition. This immediately removes it from active-task hydration and
 		// refunds exactly once; a later duplicate call sees the same failed row
 		// rather than an orphan that remains "queued" for an hour.
-		enqueueErr := errors.New("task enqueue failed: " + err.Error())
-		finalizeQueuedEnqueueFailure(h.svc, req, logIDStr, enqueueErr)
-		return nil, huma.Error500InternalServerError("Failed to enqueue task: " + err.Error())
+		enqueueErr := apperror.Wrap(apperror.CodeUpstreamUnavailable, application.GenerationEnqueueFailure, err)
+		changed, settleErr := finalizeQueuedEnqueueFailure(h.q, h.svc, req, logID, enqueueErr)
+		if settleErr == nil && !changed {
+			return queuedGenerationResponse(ctx, logID), nil
+		}
+		return nil, huma.Error503ServiceUnavailable(application.GenerationEnqueueFailure)
 	}
-	// Best-effort: stash the asynq task id on the log row for later
-	// cancel lookups. Failure here is non-fatal.
 	if asynqTaskID != "" {
-		_ = h.q.MarkGenerationLogAsynqTaskID(ctx, row.ID, asynqTaskID)
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = h.q.MarkGenerationLogAsynqTaskID(ackCtx, logID, asynqTaskID)
 	}
-
-	// 4. Return queued response. The Data.GenerateResult is empty —
-	// frontend's polling/SSE will fill it in once the worker writes
-	// the outcome.
-	out := &generateOutput{}
-	out.Body.Data.GenerateResult = application.GenerateResult{
-		Type:    "queued",
-		Content: "",
-	}
-	out.Body.Data.TaskID = logIDStr
-	if h.cache != nil {
-		h.cache.Set(ctx, taskCacheKey(userIDStr, logIDStr), TaskItem{
-			ID:          logIDStr,
-			NodeID:      input.Body.NodeId,
-			ServiceType: input.Body.ServiceType,
-			Model:       input.Body.Model,
-			Status:      "queued",
-			ResultURL:   "",
-			ErrorMsg:    "",
-			DurationMs:  0,
-			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
-		}, 15*time.Minute)
-	}
-	out.Body.RequestID = httpx.RequestIDFrom(ctx)
-	return out, nil
+	return queuedGenerationResponse(ctx, logID), nil
 }
 
 func (h *Handler) listAppProviderConfigs(ctx context.Context, _ *struct{}) (*listAppProviderConfigsOutput, error) {

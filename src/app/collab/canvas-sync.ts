@@ -1,6 +1,9 @@
 import { useEffect, useRef } from "react";
 import type { Node, Edge } from "@xyflow/react";
 
+import { taskAccountSession } from '../task-events';
+import type { CanvasDelta } from './remote-document';
+export type { CanvasDelta } from './remote-document';
 import { resolveApiUrl } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
 import { useStore, useActiveProjectReadOnly, stripHeavyFromNodeData, type Group } from "../store";
@@ -26,15 +29,6 @@ import { useStore, useActiveProjectReadOnly, stripHeavyFromNodeData, type Group 
 // computed fields can't churn the signature). Presence (cursors) is a separate
 // layer and is unaffected either way.
 const CANVAS_SYNC_ENABLED = true;
-
-export type CanvasDelta = {
-  nodesUpsert?: Node[];
-  nodesRemove?: string[];
-  edgesUpsert?: Edge[];
-  edgesRemove?: string[];
-  groupsUpsert?: Group[];
-  groupsRemove?: string[];
-};
 
 // WHITELIST the fields that cross the wire / drive the change signature. A
 // blacklist is unsafe here: ReactFlow keeps writing back COMPUTED fields
@@ -161,21 +155,19 @@ export function rebaselineFromDelta(delta: CanvasDelta, nodes: Node[], edges: Ed
 
 // ── SSE downstream + POST upstream ─────────────────────────────────────────
 
-function startCanvasStream(projectId: string, onEvent: (uid: string, delta: CanvasDelta) => void): () => void {
+type Frame = { uid: string; ops?: CanvasDelta | null; version?: number };
+function startCanvasStream(projectId: string, onEvent: (frame: Frame) => void): () => void {
   const url = resolveApiUrl(`/api/app/projects/${projectId}/canvas/stream`);
-  let source: EventSource | null = null;
-  try {
-    source = new EventSource(url, { withCredentials: true });
-  } catch {
-    return () => {};
-  }
-  source.onmessage = (e) => {
+  let source: EventSource;
+  try { source = new EventSource(url, { withCredentials: true }); }
+  catch { return () => {}; }
+  source.onmessage = e => {
     try {
-      const frame = JSON.parse(e.data) as { uid?: string; ops?: CanvasDelta };
-      if (frame?.uid && frame.ops) onEvent(frame.uid, frame.ops);
+      const frame = JSON.parse(e.data) as Frame;
+      if (frame?.uid && (frame.ops || Number.isSafeInteger(frame.version))) onEvent(frame);
     } catch { /* ignore malformed frame */ }
   };
-  return () => { try { source?.close(); } catch { /* ignore */ } };
+  return () => { source.onmessage = null; source.close(); };
 }
 
 async function broadcastCanvasDelta(projectId: string, delta: CanvasDelta): Promise<boolean> {
@@ -222,29 +214,63 @@ export function useCanvasSync(): void {
     diffAgainstBaseline(s0.nodes, s0.edges, s0.groups, base); // seed (discard result)
     baselineRef.current = base;
 
-    const stop = startCanvasStream(activeId, (fromUid, delta) => {
-      if (fromUid === uid) return; // echo suppression
-      // Freeze this editor's draft on CAS conflict. Incoming last-write-wins
-      // deltas must not replace the local edits offered for recovery.
-      if (useStore.getState().canvasSaveConflict) return;
-      applyRemoteCanvasDelta(delta);
-      // Rebaseline from the post-apply store state so the publish diff below
-      // does NOT re-broadcast what we just applied (prevents ping-pong).
+    const epoch = taskAccountSession();
+    let closed = false;
+    let targetRevision = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let fetching = false;
+    const current = () => !closed && epoch === taskAccountSession() && useStore.getState().activeBackendProjectId === activeId;
+    const synchronize = async (retry = true) => {
+      if (!current() || fetching) return;
+      const state = useStore.getState();
+      if (targetRevision <= state.canvasRevision || state.canvasSaveConflict || state.hasUnsavedCanvasChanges()) return;
+      const revision = targetRevision;
+      fetching = true;
+      const applied = await state.syncRemoteCanvas(activeId, revision);
+      fetching = false;
+      if (!current()) return;
+      const latest = useStore.getState();
+      if (applied) {
+        const snapshot = emptyBaseline();
+        diffAgainstBaseline(latest.nodes, latest.edges, latest.groups, snapshot);
+        baselineRef.current = snapshot;
+      }
+      if (targetRevision > revision) void synchronize();
+      else if (retry && targetRevision > latest.canvasRevision) timer = setTimeout(() => void synchronize(false), 1000);
+    };
+    const stop = startCanvasStream(activeId, frame => {
+      if (!current()) return;
+      if (frame.version && frame.version > targetRevision) {
+        // Another tab using this same account can commit changes, too.
+        targetRevision = frame.version;
+        void synchronize();
+      }
+      if (frame.uid === uid || !frame.ops || !applyRemoteCanvasDelta(frame.ops)) return;
       const s = useStore.getState();
-      rebaselineFromDelta(delta, s.nodes, s.edges, s.groups, baselineRef.current);
+      rebaselineFromDelta(frame.ops, s.nodes, s.edges, s.groups, baselineRef.current);
     });
-    return stop;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, uid, canvasHydrated]);
+    const retrySync = () => { void synchronize(); };
+    window.addEventListener('online', retrySync);
+    window.addEventListener('focus', retrySync);
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      stop();
+      window.removeEventListener('online', retrySync);
+      window.removeEventListener('focus', retrySync);
+    };
+  }, [activeId, uid, canvasHydrated, applyRemoteCanvasDelta]);
 
   // Publish local edits (debounced diff vs baseline). Visitors never broadcast.
   useEffect(() => {
     if (!CANVAS_SYNC_ENABLED) return;
     if (!activeId || !uid || readOnly || !canvasHydrated || canvasSaveConflict) return;
+    const epoch = taskAccountSession();
     const t = setTimeout(() => {
       const base = baselineRef.current;
       const s = useStore.getState();
-      if (s.canvasSaveConflict) return;
+      if (epoch !== taskAccountSession() || s.activeBackendProjectId !== activeId || !s.canvasHydrated ||
+        s.canvasSaveConflict || !s.hasUnsavedCanvasChanges()) return;
       // diffAgainstBaseline OPTIMISTICALLY advances the baseline. If the POST
       // fails (network, 4 MB cap), re-dirty the delta's ids so the next diff
       // recomputes + retries them — otherwise the advanced baseline would hide

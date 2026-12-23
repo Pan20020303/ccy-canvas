@@ -3,6 +3,8 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { ArrowUp, ChevronRight, Layers3, LoaderCircle, Plus, Search, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../auth/AuthProvider';
+import { taskAccountSession } from '../task-events';
+import { openBackendCanvas } from './canvas-header/canvas-navigation';
 import { useStore } from '../store';
 import { listTemplates, useTemplate, type CanvasTemplate } from '../api/projects';
 import logo from '../../imports/logo-login.png';
@@ -54,7 +56,10 @@ export function HomePage() {
     catch { if (request === templateRequest.current) setTemplatesError(zh ? '精选模板暂时加载失败。' : 'Templates could not be loaded.'); }
     finally { if (request === templateRequest.current) setTemplatesLoading(false); }
   }, [user?.id, zh]);
-  useEffect(() => { if (user) void refreshProjects(); }, [user?.id, refreshProjects]);
+  // Auth initializes the list. Refresh metadata when returning from the editor.
+  useEffect(() => {
+    if (user && useStore.getState().canvasHydrated) void refreshProjects();
+  }, [user?.id, refreshProjects]);
   useEffect(() => { void refreshTemplates(); return () => { templateRequest.current += 1; }; }, [refreshTemplates]);
   const recent = useMemo(() => projects.filter(p => (recentTab === 'all' || (recentTab === 'collab' ? p.is_collaborative : !p.is_collaborative)) && p.name.toLowerCase().includes(recentSearch.trim().toLowerCase())).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).slice(0, 5), [projects, recentSearch, recentTab]);
 
@@ -77,15 +82,16 @@ export function HomePage() {
     setIdea(''); navigate('/app');
   });
   const openProject = (id: string) => run(async () => {
-    const state = useStore.getState();
-    if (state.activeBackendProjectId !== id || !state.canvasHydrated) await state.switchBackendProject(id);
-    if (!useStore.getState().canvasHydrated) throw new Error(zh ? '画布加载失败，请稍后重试。' : 'Canvas could not be loaded.');
+    if (!await openBackendCanvas(id)) throw new Error(zh ? '画布加载失败，请稍后重试。' : 'Canvas could not be loaded.');
     navigate('/app');
   });
   const applyTemplate = (id: string) => run(async () => {
+    const session = taskAccountSession();
     const created = await useTemplate(id);
-    await refreshProjects(); await useStore.getState().switchBackendProject(created.id);
-    if (!useStore.getState().canvasHydrated) throw new Error(zh ? '模板已复制，但加载失败，请在无限画布中重试打开。' : 'Template copied. Open it from Canvases to retry loading.');
+    if (session !== taskAccountSession()) return;
+    await refreshProjects();
+    if (session !== taskAccountSession()) return;
+    if (!await openBackendCanvas(created.id)) throw new Error(zh ? '模板已复制，但加载失败，请在无限画布中重试打开。' : 'Template copied. Open it from Canvases to retry loading.');
     navigate('/app');
   });
   const startCreating = () => { void create(); };
