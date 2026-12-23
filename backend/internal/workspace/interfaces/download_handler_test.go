@@ -124,7 +124,9 @@ func TestDownloadKeepsCachedOriginalAvailableWhenCloudIsBlocked(t *testing.T) {
 	request.AddCookie(cookie)
 	response := httptest.NewRecorder()
 	handler(response, request)
-	var result struct { Data downloadLinkData `json:"data"` }
+	var result struct {
+		Data downloadLinkData `json:"data"`
+	}
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
