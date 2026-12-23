@@ -77,6 +77,7 @@ describe('image results gallery', () => {
     await click('更多图片操作'); await click('全部添加到画布');
     expect(addAll).toHaveBeenCalledOnce(); expect(document.querySelector('[role="menu"]')).toBeNull();
     await click('更多图片操作'); await click('下载全部');
+    await act(async () => { await import('../BatchDownloadPanel'); });
     expect(vi.mocked(buildDownloadZip).mock.calls[0][0].map(item => item.url)).toEqual(images);
     expect(saveDownloadBlob).toHaveBeenCalledOnce();
     expect(document.querySelector('[aria-label="批量下载任务"]')?.textContent).toContain('成功 4 项');

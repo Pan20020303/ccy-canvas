@@ -8,7 +8,7 @@ permissions:
 jobs:
   health:
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
       - name: Check the publicly deployed release
         run: |
@@ -27,4 +27,32 @@ jobs:
               except Exception:
                   if time.monotonic()>=deadline:raise
                   time.sleep(5)
+          PY
+      - name: Check the generation queue independently of canvas readiness
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.error,urllib.request
+          def get(path):
+              request=urllib.request.Request('https://152.136.110.180/ccyapi/api/health'+path,headers={'Cache-Control':'no-cache'})
+              try:
+                  with urllib.request.urlopen(request,timeout=8) as response:return json.load(response)['data']
+              except urllib.error.HTTPError as error:
+                  if error.code!=503:raise
+                  return json.load(error)['data']
+          deadline=time.monotonic()+120
+          while True:
+              try:
+                  api=get('')
+                  if api.get('status')!='ok':raise RuntimeError('API unavailable')
+                  if not api.get('queue_probe'):
+                      print('::warning::This release predates independent queue monitoring.')
+                      break
+                  queue=get('/queue')
+                  if queue['status']!='ok' or queue['redis']!='ok':
+                      raise RuntimeError('Generation queue degraded: '+json.dumps(queue))
+                  print('Generation queue healthy:',queue)
+                  break
+              except Exception:
+                  if time.monotonic()>=deadline:raise
+                  time.sleep(8)
           PY

@@ -65,6 +65,7 @@ import {
 } from 'lucide-react';
 
 import clsx from 'clsx';
+import { CanvasLoader } from "./CanvasLoader";
 import { useStore, useActiveProjectReadOnly, eventMatchesShortcut, getCanvasConnectionIssue, sanitizeCanvasEdges, setCanvasInteractionActive, type HistoryItem, type Group } from '../store';
 import { uploadFileWithProgress } from '../api/projects';
 import { buildBulkOutboundEdges, computeGroupBounds } from '../group-routing';
@@ -336,7 +337,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
   // 批量连线松手在空白处 → 弹「添加节点」菜单；这里记下所有拖出的源节点，
   // 建好节点后一次性连上（与单根拉线的 connectingFrom 互斥）。
   const bulkConnectFrom = useRef<string[] | null>(null);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportRef = useRef(viewport);
   // Stable ref to the latest nodes array so window-level keyboard handlers
   // (which can't depend on `nodes` without re-attaching every change) can
@@ -980,49 +980,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
       });
     return curves;
   }, [bulkRouting, nodes, viewport]);
-
-  /** Mark canvas dirty whenever nodes/edges change; auto-save with 2s debounce. */
-  const dirtyRef = useRef(false);
-  useEffect(() => {
-    if (!activeBackendProjectId) return;
-    // Data-loss guard: never auto-save before the backend canvas has loaded.
-    // On refresh the store first rehydrates the heavy-media-stripped
-    // localStorage canvas; saving that back would overwrite the full backend
-    // snapshot. canvasHydrated flips true only once the real canvas is loaded.
-    if (!canvasHydrated) return;
-    dirtyRef.current = true;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      void saveCanvasToBackend().finally(() => { dirtyRef.current = false; });
-    }, 2000);
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    };
-  }, [nodes, edges, activeBackendProjectId, canvasHydrated, saveCanvasToBackend]);
-
-  /** Flush pending save synchronously on tab close / hard refresh, so users
-   *  don't lose the last 0-2 seconds of work that the debounce hasn't yet
-   *  written. visibilitychange + pagehide are more reliable than beforeunload
-   *  on mobile and Chrome's bfcache. */
-  useEffect(() => {
-    if (!activeBackendProjectId) return;
-    const flush = () => {
-      if (!dirtyRef.current) return;
-      if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
-      // Fire-and-forget; keepalive=true lets the browser keep the request
-      // in flight even after navigation/tab-close starts.
-      void saveCanvasToBackend({ keepalive: true }).catch(() => {});
-      dirtyRef.current = false;
-    };
-    const onPageHide = () => flush();
-    const onVisibility = () => { if (document.visibilityState === 'hidden') flush(); };
-    window.addEventListener('pagehide', onPageHide);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.removeEventListener('pagehide', onPageHide);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [activeBackendProjectId, saveCanvasToBackend]);
 
   /** Warn before leaving ONLY when the last save actually failed or we're
    *  offline — so the keepalive flush above stays the silent happy path, and
@@ -3111,6 +3068,7 @@ export const Canvas = () => {
   return (
     <ReactFlowProvider key={viewportKey ?? 'unbound-canvas'}>
       <InnerCanvas viewportKey={viewportKey} />
+      <CanvasLoader />
     </ReactFlowProvider>
   );
 };

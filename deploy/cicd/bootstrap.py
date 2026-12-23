@@ -157,6 +157,7 @@ def main():
     os.chown(authorized, account.pw_uid, account.pw_gid)
     (ADMIN / 'known_hosts').write_text('152.136.110.180 ' + Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text())
     release.atomic_json(root / 'state.json', {'current': baseline.name, 'commit': 'legacy', 'backup': str(snapshot)})
+    release.upgrade_state(CONFIG)
     release.event('bootstrap_passed', backup=str(snapshot))
 
 

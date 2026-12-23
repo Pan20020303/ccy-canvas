@@ -96,3 +96,18 @@ it('cancels stale warming when the viewport moves or the component unmounts', as
   act(() => root!.unmount()); root = undefined;
   expect(mocks.listener).toBeUndefined();
 });
+
+it('skips the stripped local cache, then avoids requesting a thumbnail already used by a tile', async () => {
+  mocks.state.canvasHydrated = false;
+  await render(); await frames();
+  expect(mocks.queue).not.toHaveBeenCalled();
+  mocks.state.backendSyncing = true;
+  await render();
+  const {collectImagePreloadTargets} = await import('../canvas-media-preload');
+  const [target] = collectImagePreloadTargets(mocks.state.nodes, {x:0,y:0,width:1000,height:600,zoom:1});
+  const tile = document.createElement('img'); tile.src = target.requestUrl; document.body.append(tile);
+  mocks.state.canvasHydrated = true;
+  mocks.state.backendSyncing = false;
+  await render(); await frames();
+  expect(mocks.queue.mock.calls[0][0]).toEqual([]);
+});

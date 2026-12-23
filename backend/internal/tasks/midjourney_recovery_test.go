@@ -14,8 +14,8 @@ func TestMidjourneyRedeliveryRequiresDurableCheckpoint(t *testing.T) {
 	for _, status := range []string{"running", "retrying"} {
 		for _, checkpoint := range []string{"", "{\"_upstream_task_id\":\"kt-1\"}", "{\"_upstream_task_id\":\"kt-1\",\"_upstream_provider_id\":\"provider-1\"}"} {
 			req := modelapp.GenerateRequest{ServiceType: "image", Model: "midjourney-v8-2"}
-			restoreProviderCheckpoint(&req, []byte(checkpoint))
-			err := validateMidjourneyRedelivery(req, status)
+			started := restoreProviderCheckpoint(&req, []byte(checkpoint))
+			err := validateMediaRedelivery(req, status, started)
 			complete := req.UpstreamTaskID != "" && req.UpstreamProviderID != ""
 			if (err == nil) != complete {
 				t.Fatalf("status=%s checkpoint=%s err=%v", status, checkpoint, err)
@@ -29,12 +29,15 @@ func TestMidjourneyRedeliveryRequiresDurableCheckpoint(t *testing.T) {
 		{ServiceType: "image", Model: "midjourney-v8-2"},
 		{ServiceType: "image", Model: "gpt-image-2"},
 	} {
-		if err := validateMidjourneyRedelivery(req, "queued"); err != nil {
+		if err := validateMediaRedelivery(req, "queued", false); err != nil {
 			t.Fatal("fresh queued task blocked", err)
 		}
 	}
-	if err := validateMidjourneyRedelivery(modelapp.GenerateRequest{ServiceType: "image", Model: "gpt-image-2"}, "running"); err != nil {
-		t.Fatal("changed unrelated image recovery policy", err)
+	for _, kind := range []string{"image", "audio", "video", "text"} {
+		err := validateMediaRedelivery(modelapp.GenerateRequest{ServiceType: kind, Model: "model"}, "running", false)
+		if (err == nil) != (kind == "text") {
+			t.Fatalf("unexpected redelivery decision for %s: %v", kind, err)
+		}
 	}
 }
 

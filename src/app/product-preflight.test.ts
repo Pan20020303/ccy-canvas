@@ -12,8 +12,9 @@ async function editor() {
   const values = new Map<string, string>();
   vi.stubGlobal('localStorage', { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => values.set(k, v),
     removeItem: (k: string) => values.delete(k), key: (i: number) => [...values.keys()][i] ?? null, get length() { return values.size; } });
-  const { useStore } = await import('./store');
-  useStore.setState({ activeBackendProjectId: 'p', activeProjectId: 'p', confirmBeforeGenerate: true,
+  const { useStore, bindStorageToUser } = await import('./store');
+  await bindStorageToUser('task-owner');
+  useStore.setState({ canvasHydrated: true, activeBackendProjectId: 'p', activeProjectId: 'p', confirmBeforeGenerate: true,
     nodes: [
       { id: 'audio', type: 'referenceAudioNode', position: { x: 0, y: 0 }, data: { url: '/uploads/voice.wav' } },
       { id: 'image', type: 'referenceImageNode', position: { x: 0, y: 0 }, data: { url: '/uploads/start.jpg' } },

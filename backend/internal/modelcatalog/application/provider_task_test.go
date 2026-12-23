@@ -10,7 +10,7 @@ type recordingTaskRepo struct {
 	logID, providerID, taskID string
 }
 
-func (r *recordingTaskRepo) RecordGenerationProviderTask(ctx context.Context, logID, providerID, taskID string) error {
+func (r *recordingTaskRepo) SetGenerationLogUpstreamTask(ctx context.Context, logID, providerID, taskID string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

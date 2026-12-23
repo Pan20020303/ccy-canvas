@@ -1,3 +1,4 @@
+import { sessionRequest } from "../session-request";
 import { ApiClientError, apiClient, resolveApiUrl } from "./client";
 import { publishRuntimeInvalidation } from "../runtimeInvalidation";
 
@@ -1884,9 +1885,7 @@ export async function toggleProviderConfigStatus(
 // User App API
 // ---------------------------------------------------------------------------
 
-export function listAppProviderConfigs(): Promise<AppProviderConfig[]> {
-  return apiClient.get<AppProviderConfig[]>("/api/app/provider-configs");
-}
+export const listAppProviderConfigs = sessionRequest(() => apiClient.get<AppProviderConfig[]>("/api/app/provider-configs"));
 
 // ---------------------------------------------------------------------------
 // Generation

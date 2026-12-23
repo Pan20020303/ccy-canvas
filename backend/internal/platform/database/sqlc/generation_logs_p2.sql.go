@@ -14,20 +14,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
-
-// SetGenerationLogUpstreamTask records the provider-side async task as soon
-// as submit succeeds. Keeping it inside request_payload avoids a schema
-// migration while still making a late provider success recoverable.
-func (q *Queries) SetGenerationLogUpstreamTask(ctx context.Context, id pgtype.UUID, providerID, taskID string) error {
-	_, err := q.db.Exec(ctx, `
-UPDATE generation_logs
-SET request_payload = COALESCE(request_payload, '{}'::jsonb) ||
-    jsonb_build_object('_upstream_provider_id', $2::text, '_upstream_task_id', $3::text)
-WHERE id = $1`, id, providerID, taskID)
-	return err
-}
 
 // SetGenerationLogProjectID scopes synchronous local-media tasks to their
 // canvas. If the browser/proxy disconnects before the long request returns,
@@ -39,77 +28,6 @@ SET request_payload = COALESCE(request_payload, '{}'::jsonb) ||
     jsonb_build_object('project_id', $2::text)
 WHERE id = $1`, id, projectID)
 	return err
-}
-
-// ─── Insert queued task with full request payload ─────────────────────
-
-type InsertGenerationLogQueuedParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	NodeID         string      `json:"node_id"`
-	ServiceType    string      `json:"service_type"`
-	Model          string      `json:"model"`
-	Prompt         string      `json:"prompt"`
-	RequestID      pgtype.UUID `json:"request_id"`
-	RequestPayload []byte      `json:"request_payload"`
-}
-
-type InsertGenerationLogQueuedRow struct {
-	ID          pgtype.UUID        `json:"id"`
-	UserID      pgtype.UUID        `json:"user_id"`
-	NodeID      string             `json:"node_id"`
-	ServiceType string             `json:"service_type"`
-	Model       string             `json:"model"`
-	Status      string             `json:"status"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-}
-
-const insertGenerationLogQueued = `
-INSERT INTO generation_logs (
-    user_id, node_id, service_type, model, prompt, status,
-    result_url, error_msg, duration_ms, request_id, request_payload
-)
-VALUES ($1, $2, $3, $4, $5, 'queued', '', '', 0, $6, $7)
-ON CONFLICT (request_id) WHERE request_id IS NOT NULL DO NOTHING
-RETURNING id, user_id, node_id, service_type, model, status, created_at
-`
-
-// InsertGenerationLogQueued inserts a new queued row. Returns the row
-// data; if the request_id was already inserted (idempotent retry),
-// returns pgx.ErrNoRows — caller should then call
-// GetGenerationLogByRequestID to fetch the existing row.
-func (q *Queries) InsertGenerationLogQueued(ctx context.Context, arg InsertGenerationLogQueuedParams) (InsertGenerationLogQueuedRow, error) {
-	row := q.db.QueryRow(ctx, insertGenerationLogQueued,
-		arg.UserID, arg.NodeID, arg.ServiceType, arg.Model, arg.Prompt,
-		arg.RequestID, arg.RequestPayload)
-	var i InsertGenerationLogQueuedRow
-	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.Model, &i.Status, &i.CreatedAt)
-	return i, err
-}
-
-// ─── Inline-path idempotent pending insert (P0-5) ─────────────────────
-
-const insertGenerationLogPendingIdempotent = `
-INSERT INTO generation_logs (
-    user_id, node_id, service_type, model, prompt, status,
-    result_url, error_msg, duration_ms, request_id
-)
-VALUES ($1, $2, $3, $4, $5, 'pending', '', '', 0, $6)
-ON CONFLICT (request_id) WHERE request_id IS NOT NULL DO NOTHING
-RETURNING id, user_id, node_id, service_type, model, status, created_at
-`
-
-// InsertGenerationLogPendingIdempotent is the inline-path twin of
-// InsertGenerationLogQueued: it records the client idempotency key on the
-// 'pending' row so a double-submitted inline generation dedupes exactly like a
-// queued one. Returns pgx.ErrNoRows when the request_id already has a row —
-// caller should fetch it via GetGenerationLogByRequestID and refund the
-// duplicate reserve.
-func (q *Queries) InsertGenerationLogPendingIdempotent(ctx context.Context, arg InsertGenerationLogQueuedParams) (InsertGenerationLogQueuedRow, error) {
-	row := q.db.QueryRow(ctx, insertGenerationLogPendingIdempotent,
-		arg.UserID, arg.NodeID, arg.ServiceType, arg.Model, arg.Prompt, arg.RequestID)
-	var i InsertGenerationLogQueuedRow
-	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.Model, &i.Status, &i.CreatedAt)
-	return i, err
 }
 
 // ─── Multi-asset result list (migration 022) ──────────────────────────
@@ -137,21 +55,6 @@ func (q *Queries) GetGenerationLogResultURLs(ctx context.Context, id pgtype.UUID
 	var urls string
 	err := q.db.QueryRow(ctx, getGenerationLogResultURLs, id).Scan(&urls)
 	return urls, err
-}
-
-// ─── Idempotency lookup ───────────────────────────────────────────────
-
-const getGenerationLogByRequestID = `
-SELECT id, user_id, node_id, service_type, model, status, created_at
-FROM generation_logs
-WHERE request_id = $1
-`
-
-func (q *Queries) GetGenerationLogByRequestID(ctx context.Context, requestID pgtype.UUID) (InsertGenerationLogQueuedRow, error) {
-	row := q.db.QueryRow(ctx, getGenerationLogByRequestID, requestID)
-	var i InsertGenerationLogQueuedRow
-	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.Model, &i.Status, &i.CreatedAt)
-	return i, err
 }
 
 // ─── Worker: load payload ─────────────────────────────────────────────
@@ -250,7 +153,7 @@ SET status = 'persisting',
     asset_status = 'persisting',
     asset_error = '',
     asset_last_attempt_at = NOW()
-WHERE id = $1
+WHERE id = $1 AND status IN ('pending','queued','running','retrying')
 `
 
 // content_type 不是 generation_logs 的列，所以不入库。此前 SQL 把 duration
@@ -259,8 +162,11 @@ WHERE id = $1
 // (「生成成功但没返图/任务失败」的一大来源)。duration 归位到 $5、去掉 $5 的
 // content_type 传参即可。ContentType 仍保留在 Params(异步转存 payload 用它)。
 func (q *Queries) MarkGenerationLogPersisting(ctx context.Context, arg MarkGenerationLogPersistingParams) error {
-	_, err := q.db.Exec(ctx, markGenerationLogPersisting,
+	tag, err := q.db.Exec(ctx, markGenerationLogPersisting,
 		arg.ID, arg.StagingUrl, arg.StagingPath, arg.CosKey, arg.DurationMs)
+	if err == nil && tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
 	return err
 }
 
@@ -279,11 +185,14 @@ SET status = 'success',
     asset_error = '',
     cache_hit = true,
     duration_ms = CASE WHEN $3 > 0 THEN $3 ELSE duration_ms END
-WHERE id = $1
+WHERE id = $1 AND status = 'persisting'
 `
 
 func (q *Queries) MarkGenerationLogAssetReady(ctx context.Context, arg MarkGenerationLogAssetReadyParams) error {
-	_, err := q.db.Exec(ctx, markGenerationLogAssetReady, arg.ID, arg.CosUrl, arg.DurationMs)
+	tag, err := q.db.Exec(ctx, markGenerationLogAssetReady, arg.ID, arg.CosUrl, arg.DurationMs)
+	if err == nil && tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
 	return err
 }
 
@@ -295,7 +204,7 @@ SET asset_status = $2,
     asset_last_attempt_at = NOW(),
     error_msg = CASE WHEN $2 = 'cos_failed' THEN $3 ELSE error_msg END,
     status = CASE WHEN $2 = 'cos_failed' THEN 'error' ELSE status END
-WHERE id = $1
+WHERE id = $1 AND ($2 = 'temporary_url' OR status = 'persisting')
 `
 
 func (q *Queries) MarkGenerationLogAssetFailed(ctx context.Context, id pgtype.UUID, status string, errMsg string) error {
@@ -304,6 +213,8 @@ func (q *Queries) MarkGenerationLogAssetFailed(ctx context.Context, id pgtype.UU
 }
 
 type LoadGenerationAssetRow struct {
+	ProjectID   string
+	RetryCount  int32
 	ID          pgtype.UUID        `json:"id"`
 	UserID      pgtype.UUID        `json:"user_id"`
 	NodeID      string             `json:"node_id"`
@@ -316,7 +227,8 @@ type LoadGenerationAssetRow struct {
 }
 
 const loadGenerationAsset = `
-SELECT id, user_id, node_id, service_type, staging_path, staging_url, cos_key, status, created_at
+SELECT id, user_id, node_id, service_type, staging_path, staging_url, cos_key, status, created_at,
+       COALESCE(request_payload->>'project_id', request_payload->>'ProjectID', ''), asset_retry_count
 FROM generation_logs
 WHERE id = $1
 `
@@ -324,7 +236,7 @@ WHERE id = $1
 func (q *Queries) LoadGenerationAsset(ctx context.Context, id pgtype.UUID) (LoadGenerationAssetRow, error) {
 	row := q.db.QueryRow(ctx, loadGenerationAsset, id)
 	var i LoadGenerationAssetRow
-	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.StagingPath, &i.StagingUrl, &i.CosKey, &i.Status, &i.CreatedAt)
+	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.StagingPath, &i.StagingUrl, &i.CosKey, &i.Status, &i.CreatedAt, &i.ProjectID, &i.RetryCount)
 	return i, err
 }
 

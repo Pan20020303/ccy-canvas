@@ -43,7 +43,9 @@ import {
 import { computeGroupBounds } from './group-routing';
 import { canvasDocumentToken, retainCanvasArrayToken } from './canvas-document-token';
 import { createAssetSyncJournal, type AssetMutation, type AssetSyncState } from './asset-sync';
-import { clearReferencePayloadValue, getReferencePayloadValue, isPublicHttpAssetUrl, isTransientBrowserMediaUrl, resolveBackendAssetUrl } from './reference-media';
+import { createBackgroundSave } from './canvas-background-save';
+import { readTextReply, resetTextPreviews, setTextPreview } from './text-generation';
+import { clearReferencePayloads, clearReferencePayloadValue, getReferencePayloadValue, isPublicHttpAssetUrl, isTransientBrowserMediaUrl, resolveBackendAssetUrl } from './reference-media';
 import { getModelTemplate } from './model-templates';
 import { isSeedance25Model, orderedReferenceConnections, reconcileReferenceConnectionEdits, seedanceReferenceIndexIssues, usesConnectedReferenceInputs } from './reference-connections';
 import { buildZImageParams, type ZImageParams } from './zimage-params';
@@ -339,6 +341,7 @@ type AppState = {
   refreshBackendProjects: () => Promise<void>;
   createBackendProject: (name: string) => Promise<BackendProject | null>;
   switchBackendProject: (id: string) => Promise<boolean>;
+  forgetDeletedProject: (id: string) => void;
   /** Re-fetch the active project's canvas from the backend WITHOUT saving the
    *  current (stale) state first — used after a version restore so the restored
    *  snapshot isn't clobbered by the outgoing nodes. */
@@ -941,11 +944,15 @@ const seedInvitations: AdminInvitation[] = [
   { id: 'inv-3', code: 'STUDIOVIEW', status: 'active', defaultSpaceId: 'space-team-studio', usageCount: 0 },
 ];
 
+function generationKey(state: AppState, nodeId: string) {
+  return JSON.stringify([taskAccountSession(), storageUserId, state.activeSpaceId,
+    state.activeSpaceType, state.activeProjectId, state.activeBackendProjectId, nodeId]);
+}
 const runAborters: Record<string, AbortController> = {};
 const runTokens: Record<string, string> = {};
 
 type GenerationSetter = (update: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void;
-type GenerationView = { get: () => AppState; set: GenerationSetter; valid: () => boolean; visible: () => boolean };
+type GenerationView = { get: () => AppState; set: GenerationSetter; valid: () => boolean; visible: () => boolean; background: ReturnType<typeof createBackgroundSave> };
 const generationViews = new Map<string, GenerationView>();
 const savedCanvasVersions = new Map<string, number>();
 
@@ -962,28 +969,26 @@ function generationView(getRaw: () => AppState, setRaw: GenerationSetter): Gener
   const visible = () => ownerAlive() && getRaw().activeProjectId === initial.activeProjectId
     && getRaw().activeSpaceId === initial.activeSpaceId;
   const durableOrigin = initial.canvasHydrated && initial.backendProjects.some(project => project.id === initial.activeBackendProjectId);
-  const valid = () => ownerAlive() && (visible() || durableOrigin && getRaw().activeSpaceId === initial.activeSpaceId);
+  const valid = () => ownerAlive() && generationViews.get(key) === view
+    && (visible() || durableOrigin && getRaw().activeSpaceId === initial.activeSpaceId);
   let activeRun = initial.activeRun;
-  let saveTimer: ReturnType<typeof setTimeout> | undefined;
-  let saving = false;
-  let dirty = false;
   const versionKey = `${owner}:${initial.activeBackendProjectId}`;
-  const saveBackground = async () => {
-    if (!valid() || !initial.activeBackendProjectId || saving || visible()) return;
-    saving = true;
-    dirty = false;
-    const snapshot = getRaw().projectStateById[initial.activeProjectId];
+  const background = createBackgroundSave(async () => {
+    if (!valid() || !initial.activeBackendProjectId || visible()) return true;
     try {
+      const snapshot = getView();
+      const draft = stageCanvasRecovery(snapshot);
       const saved = await saveCanvas(initial.activeBackendProjectId, canvasNodesForSave(snapshot.nodes), snapshot.edges, snapshot.groups,
-        { expectedVersion: savedCanvasVersions.get(versionKey) ?? initial.canvasRevision });
-      if (valid()) savedCanvasVersions.set(versionKey, saved.version);
+        { expectedVersion: snapshot.canvasRevision });
+      if (!valid()) return false;
+      savedCanvasVersions.set(versionKey, saved.version);
+      await clearSavedDraft(draft);
+      return true;
     } catch (error) {
       if (valid()) toast.warning(`后台保存失败：${error instanceof Error ? error.message : String(error)}`, { id: `background-save-${key}` });
-    } finally {
-      saving = false;
-      if (dirty && valid()) saveTimer = setTimeout(() => { void saveBackground(); }, 1500);
+      return false;
     }
-  };
+  });
   const getView = (): AppState => {
     const current = getRaw();
     if (!valid()) return current;
@@ -1018,13 +1023,17 @@ function generationView(getRaw: () => AppState, setRaw: GenerationSetter): Gener
       return { ...(patch.history ? { history: patch.history } : {}), projectStateById,
         ...syncActiveSpaceSnapshot(state, { projectStateById, ...(patch.history ? { history: patch.history } : {}) }) };
     });
-    if (patch.nodes) {
-      dirty = true;
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => { void saveBackground(); }, 1500);
+    if (patch.nodes || patch.edges || patch.groups) {
+      // A reload inside the debounce window must still offer the latest result.
+      try {
+        void stageCanvasRecovery(getView()).persisted.then(ok => {
+          if (!ok && valid()) toast.warning(recoveryFailureMessage, { id: `background-recovery-${key}` });
+        });
+      } catch { toast.warning(recoveryFailureMessage, { id: `background-recovery-${key}` }); }
+      background.schedule();
     }
   };
-  const view = { get: getView, set: setView, valid, visible };
+  const view: GenerationView = { get: getView, set: setView, valid, visible, background };
   generationViews.set(key, view);
   return view;
 }
@@ -1412,6 +1421,7 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
  *  Silent on network errors — a failed poll just leaves nodes in their
  *  current 'running' state until the next tick. */
 async function pollTrackedTasks(getStore: () => AppState, setStore: (updater: (state: AppState) => Partial<AppState>) => void) {
+  if (storageUserId && !getStore().canvasHydrated) return;
   const isCurrentContext = captureTaskContext(getStore);
   // Reconcile the tracked set with what's actually in the store: keep
   // actively running nodes and queued-after-timeout nodes that may have
@@ -1428,7 +1438,8 @@ async function pollTrackedTasks(getStore: () => AppState, setStore: (updater: (s
     .filter((n) => {
       const data = n.data as Record<string, unknown>;
       const status = data?.status;
-      if (status === 'cancelled') return false;
+      // Text streams have no backend job to poll or recover by node ID.
+      if (status === 'cancelled' || (n.type === 'textNode' && !data.taskId)) return false;
       if (status === 'running' || status === 'generating') return true;
       if (data?.queuedAfterTimeout === true) return true;
       const taskId = typeof data?.taskId === 'string' ? (data.taskId as string) : '';
@@ -1471,7 +1482,7 @@ async function pollTrackedTasks(getStore: () => AppState, setStore: (updater: (s
 
   const requests: Promise<TaskItem[]>[] = [];
   if (withoutTaskId.length > 0) {
-    requests.push(batchTasksByNodeIds(withoutTaskId).catch((err) => {
+    requests.push(batchTasksByNodeIds(withoutTaskId, getStore().activeBackendProjectId ?? undefined).catch((err) => {
       // eslint-disable-next-line no-console
       console.warn('[taskPoller] batchTasksByNodeIds failed', err);
       return [];
@@ -1488,7 +1499,9 @@ async function pollTrackedTasks(getStore: () => AppState, setStore: (updater: (s
   const results = await Promise.all(requests);
   if (!isCurrentContext()) return;
   for (const tasks of results) {
+    if (!Array.isArray(tasks)) continue;
     for (const task of tasks) {
+      if (!task?.id || !task.node_id) continue;
       // Older batch projections omit project_id. Resolve the precise task
       // before binding an unscoped row to a copied canvas node.
       const resolved = !task.project_id && nodes.find(node => node.id === task.node_id)?.data.taskId !== task.id
@@ -1504,7 +1517,6 @@ async function pollTrackedTasks(getStore: () => AppState, setStore: (updater: (s
  *  state without taking the store as a parameter every call. */
 function ensureTaskPollerStarted(getStore: () => AppState, setStore: (updater: (state: AppState) => Partial<AppState>) => void) {
   if (taskPollerTimer) return;
-  void pollTrackedTasks(getStore, setStore);
   taskPollerTimer = setInterval(() => {
     // Keep polling as a safety net even when SSE is connected. If a browser
     // misses an event while the worker fails fast, the node still reconciles.
@@ -1703,9 +1715,17 @@ async function hydrateActiveTasks(
   }
   if (accountEpoch !== taskAccountSession() || !tasks || tasks.length === 0) return;
 
-  const pending = new Map(tasks.map((t) => [t.node_id, t]));
-  const applied = applyActiveTasksToNodes([...pending.values()], getStore, setStore);
-  for (const id of applied) pending.delete(id);
+  // Two copied projects can share a node ID. Only consume the binding for
+  // the document that has actually finished hydrating.
+  const pending = new Map(tasks.map(t => [t.id, t]));
+  const rebind = () => {
+    if (!getStore().canvasHydrated) return;
+    const applied = applyActiveTasksToNodes([...pending.values()], getStore, setStore);
+    for (const [id, task] of pending) {
+      if (applied.has(task.node_id) && (!task.project_id || task.project_id === getStore().activeBackendProjectId)) pending.delete(id);
+    }
+  };
+  rebind();
   if (pending.size === 0) return;
 
   // Some target nodes haven't loaded yet (canvas snapshot is async). Re-apply
@@ -1713,15 +1733,18 @@ async function hydrateActiveTasks(
   const unsubscribe = useStore.subscribe(() => {
     if (accountEpoch !== taskAccountSession()) { unsubscribe(); return; }
     if (pending.size === 0) { unsubscribe(); return; }
-    const applied = applyActiveTasksToNodes([...pending.values()], getStore, setStore);
-    for (const id of applied) pending.delete(id);
+    rebind();
     if (pending.size === 0) unsubscribe();
   });
   setTimeout(() => unsubscribe(), 30000);
 }
 
 let storageUserId = '';
-let assetLibraryOwner = '';
+let resettingSession = false;
+function captureAccount() {
+  const epoch = taskAccountSession();
+  return () => epoch === taskAccountSession();
+}
 
 function storageKey(name: string): string {
   return storageUserId ? `${name}-${storageUserId}` : name;
@@ -1940,6 +1963,7 @@ const debouncedJSONStorage = {
     }
   },
   setItem: (name: string, value: unknown) => {
+    if (resettingSession) return;
     pendingPersist = {
       name,
       value,
@@ -2037,6 +2061,17 @@ function applyLightPrefsOverride() {
 
 export async function bindStorageToUser(userId: string): Promise<void> {
   if (storageUserId === userId) return;
+  for (const controller of Object.values(runAborters)) controller.abort();
+  for (const key of Object.keys(runAborters)) delete runAborters[key];
+  for (const key of Object.keys(runTokens)) delete runTokens[key];
+  clearReferencePayloads();
+  resetTextPreviews();
+  setCanvasInteractionActive(false);
+  lastSavedCanvasSignature = '';
+  canvasSaveInFlight = null;
+  canvasDrafts.clear();
+  protectedRecoveryIds.clear();
+  for (const view of generationViews.values()) view.background.dispose();
   generationViews.clear();
   savedCanvasVersions.clear();
   cancelCanvasSubmissions();
@@ -2053,21 +2088,25 @@ export async function bindStorageToUser(userId: string): Promise<void> {
   if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
   sseReconnectTimer = null;
   activeTasksHydrated = false;
+  if (taskPollerTimer) clearInterval(taskPollerTimer);
+  taskPollerTimer = null;
   trackedTaskNodes.clear();
+  // Reset before reading storage, including on logout and when the new slot
+  // is absent/corrupt. Never write the reset snapshot over an existing slot.
+  resettingSession = true;
+  try {
+    useStore.setState(useStore.getInitialState(), true);
+    if (!userId) bindCanvasPreferences('');
+  }
+  finally { resettingSession = false; }
+  if (!userId) return;
+  const current = captureAccount();
+  try { await useStore.persist.rehydrate(); }
+  catch { /* blocked or corrupt local storage: keep the clean initial state */ }
+  if (!current()) return;
+  ensureTaskPollerStarted(useStore.getState, useStore.setState as never);
   ensureTaskStreamStarted(useStore.getState, useStore.setState as never);
   void hydrateActiveTasks(useStore.getState, useStore.setState as never);
-  const rehydrated = useStore.persist.rehydrate();
-  // 项目列表/画布加载必须等账号自己的持久化状态恢复完成。之前这里 fire-and-forget，
-  // AuthProvider 紧接着 loadBackendProjects() 时经常读到 null，于是每次刷新都打开
-  // projects[0]（用户看到的就是固定跳回「古偶甜宠」）。
-  try {
-    if (rehydrated && typeof (rehydrated as Promise<void>).then === 'function') {
-      await rehydrated;
-    }
-  } catch {
-    // 损坏/不可用的本地存储不应阻断登录；项目加载会安全退回服务端第一项。
-  }
-  // 独立小键在整仓 rehydrate 之后覆盖,保证大 blob 里的旧值压不过它。
   applyLightPrefsOverride();
 }
 
@@ -2343,6 +2382,11 @@ function canvasNodesForSave(nodes: Node[]): Node[] {
   return nodes.map(n => {
     const { selected: _selected, dragging: _dragging, measured: _measured, resizing: _resizing, ...persistent } = n;
     const data = n.data as Record<string, unknown> | undefined;
+    // Browser-only streams cannot resume on refresh. Persist the previous
+    // committed draft as editable until a terminal SSE message arrives.
+    if (n.type === 'textNode' && !data?.taskId && (data?.status === 'running' || data?.status === 'generating')) {
+      return { ...persistent, data: { ...data, status: 'idle', queuedAfterTimeout: false, runningStartedAt: undefined } };
+    }
     return data?.status === 'running' || data?.status === 'generating'
       ? { ...persistent, data: { ...data, status: 'running', queuedAfterTimeout: true, error: undefined } }
       : persistent;
@@ -2388,6 +2432,13 @@ function stageCanvasRecovery(state: AppState): CanvasDraft {
   }, () => { record.durable = false; return false; });
   canvasDrafts.set(key, record);
   return record;
+}
+
+async function clearSavedDraft(draft: CanvasDraft) {
+  await draft.persisted;
+  if (!protectedRecoveryIds.has(draft.snapshot.id)) await removeCanvasRecovery(draft.owner, draft.snapshot.id);
+  const key = draftKey(draft.snapshot.projectId, draft.owner);
+  if (canvasDrafts.get(key) === draft) canvasDrafts.delete(key);
 }
 
 const recoveryFailureMessage = '本地恢复副本未能写入（存储空间不足或浏览器禁用存储）。请下载本地快照后再离开；当前编辑仍保留。';
@@ -2443,6 +2494,66 @@ function computeActiveProjectReadOnly(state: AppState): boolean {
   const id = state.activeBackendProjectId;
   if (!id) return false;
   return state.backendProjects.find((p) => p.id === id)?.my_role === 'visitor';
+}
+
+// Fetch and commit the whole document atomically. Until commit, the previous
+// editor remains active so generation and user edits can be saved normally.
+async function openCanvas(id: string, get: () => AppState, set: GenerationSetter, current: () => boolean, initial = false) {
+  const key = JSON.stringify([storageUserId, taskAccountSession(), get().activeSpaceId, id]);
+  const background = generationViews.get(key)?.background;
+  if (background?.pending() && !await background.flush()) return false;
+  if (!current()) return false;
+  const beforeLoad = get().projectStateById[id];
+  const [canvas, recovery] = await Promise.all([getCanvas(id), readCanvasRecovery(storageUserId, id)]);
+  if (!current()) return false;
+  if (!canvas || (canvas.project_id && canvas.project_id !== id) || !Array.isArray(canvas.nodes) || !Array.isArray(canvas.edges)) {
+    throw new Error('项目数据异常，请稍后重试。');
+  }
+  // A stream can complete on either document while the read is in flight.
+  let retained = recovery;
+  while (background?.pending() || (!initial && (canvasSaveInFlight || get().hasUnsavedCanvasChanges()))) {
+    if (background?.pending()) {
+      if (!await background.flush() || !current()) return false;
+      retained = await readCanvasRecovery(storageUserId, id);
+      if (!current()) return false;
+    }
+    if (!initial && (canvasSaveInFlight || get().hasUnsavedCanvasChanges())) {
+      if (!await get().saveCanvasToBackend() || !current()) return false;
+    }
+  }
+  const versionKey = draftKey(id);
+  const fresh = get().projectStateById[id];
+  const changed = beforeLoad !== fresh;
+  const version = Number.isSafeInteger(canvas.version) ? canvas.version : 0;
+  const acknowledged = savedCanvasVersions.get(versionKey) ?? 0;
+  const local = acknowledged > version || (changed && acknowledged === version) ? fresh : undefined;
+  const revision = local ? acknowledged : version;
+  savedCanvasVersions.set(versionKey, revision);
+  if (retained) protectedRecoveryIds.add(retained.id);
+  const streamContext = { ...get(), activeProjectId: id, activeBackendProjectId: id };
+  const liveText = background ? new Map(fresh?.nodes.filter(n => n.type === 'textNode').map(n => [n.id, n])) : undefined;
+  const nodes = canvasNodesForSave(local?.nodes ?? canvas.nodes as Node[]).map(node => {
+    if (node.type !== 'textNode' || !background) return node;
+    const source = liveText?.get(node.id);
+    if (!source || !runAborters[generationKey(streamContext, node.id)]) return node;
+    return { ...node, data: { ...node.data, status: 'running', runningStartedAt: source.data.runningStartedAt } };
+  });
+  const edges = sanitizeCanvasEdges(local?.edges ?? canvas.edges as Edge[]);
+  const groups = local?.groups ?? (Array.isArray(canvas.groups) ? canvas.groups as Group[] : []);
+  lastSavedCanvasSignature = canvasSignature(id, nodes, edges, groups);
+  set(state => {
+    const projectStateById = { ...state.projectStateById, [id]: createCanvasSnapshot(nodes, edges, groups) };
+    return {
+      nodes, edges, groups, projectStateById,
+      activeProjectId: id, activeBackendProjectId: id,
+      canvasRevision: revision, canvasHydrated: true,
+      canvasSaveStatus: 'saved', canvasSaveError: null, canvasSaveConflict: false,
+      canvasRecovery: retained, canvasRecoveryError: null,
+      undoStack: [], redoStack: [], copiedCanvasSelection: null, activeRun: null, pendingRunConfirm: [],
+      ...syncActiveSpaceSnapshot(state, { projectStateById, activeProjectId: id }),
+    };
+  });
+  return true;
 }
 
 export const useStore = create<AppState>()(persist((set, get) => ({
@@ -2660,6 +2771,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     };
   }),
   hydrateHistory: async () => {
+    const current = captureAccount();
     const { activeSpaceId } = get();
     let remote: HistoryItem[];
     try {
@@ -2667,6 +2779,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     } catch {
       return; // best-effort; keep whatever is local
     }
+    if (!current() || activeSpaceId !== get().activeSpaceId) return;
     set((state) => {
       // Merge server items with any local-only items, newest-first, dedup by id.
       const byId = new Map<string, HistoryItem>();
@@ -2715,6 +2828,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     return {
       activeSpaceId: id,
       activeSpaceType: nextSpaceType,
+      activeBackendProjectId: null, canvasHydrated: false, canvasRevision: 0,
       projects: nextSnapshot.projects,
       activeProjectId: nextSnapshot.activeProjectId,
       projectStateById: nextSnapshot.projectStateById,
@@ -2722,7 +2836,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       nodes: createCanvasSnapshot(nextProjectCanvas.nodes).nodes,
       edges: createCanvasSnapshot([], nextProjectCanvas.edges).edges,
       groups: createCanvasSnapshot([], [], nextProjectCanvas.groups).groups,
-      undoStack: [],
+      undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [],
       copiedCanvasSelection: null,
       spaceSnapshotsById: currentSpaceSnapshot,
     };
@@ -2742,10 +2856,11 @@ export const useStore = create<AppState>()(persist((set, get) => ({
         item.id === state.activeProjectId ? { ...item, updatedAt: now } : item
       )),
       activeProjectId: id,
+      activeBackendProjectId: null, canvasHydrated: false, canvasRevision: 0,
       nodes: [],
       edges: [],
       groups: [],
-      undoStack: [],
+      undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [],
       copiedCanvasSelection: null,
       projectStateById: {
         ...syncActiveProjectState(state).projectStateById,
@@ -2769,10 +2884,11 @@ export const useStore = create<AppState>()(persist((set, get) => ({
 
     return {
       activeProjectId: id,
+      activeBackendProjectId: null, canvasHydrated: false, canvasRevision: 0,
       nodes: createCanvasSnapshot(nextProjectState.nodes).nodes,
       edges: createCanvasSnapshot([], nextProjectState.edges).edges,
       groups: createCanvasSnapshot([], [], nextProjectState.groups).groups,
-      undoStack: [],
+      undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [],
       copiedCanvasSelection: null,
       projects: state.projects.map((project) => (
         project.id === id ? { ...project, updatedAt: now } : project
@@ -2808,86 +2924,44 @@ export const useStore = create<AppState>()(persist((set, get) => ({
   canvasRecoveryError: null,
 
   refreshBackendProjects: async () => {
+    const current = captureAccount();
+    const previous = get().backendProjects;
     try {
       const projects = await listProjects();
-      set({ backendProjects: projects });
+      if (current() && get().backendProjects === previous) set({ backendProjects: projects });
     } catch {
       // Best-effort — keep the current list on failure.
     }
   },
 
   loadBackendProjects: async () => {
+    if (get().backendSyncing) return;
+    const current = captureAccount();
     set({ backendSyncing: true });
     try {
-      const projects = await listProjects();
-      if (projects.length === 0) return;
-      // 2026-07 修复:刷新后必须回到用户上次所在的项目,而不是无脑跳到
-      // projects[0] —— 否则刚建的节点看起来"消失"了(其实好好待在原项目
-      // 里,是画布自己切走了)。activeBackendProjectId 已持久化,优先用它。
-      const persistedId = get().activeBackendProjectId;
-      const first = (persistedId && projects.find((p) => p.id === persistedId)) || projects[0];
-      // IMPORTANT: do NOT set activeBackendProjectId yet. Auto-save is gated
-      // on canvasHydrated, but we still keep the project id assignment until
-      // after the canvas resolves so the whole "active project" state flips
-      // atomically and the heavy-stripped localStorage canvas can never be
-      // saved back over the real backend snapshot mid-load.
-      set({ backendProjects: projects });
-      // Load canvas for the restored/first project.
-      try {
-        const [canvas, recovery] = await Promise.all([
-          getCanvas(first.id), readCanvasRecovery(storageUserId, first.id),
-        ]);
-        if (recovery) protectedRecoveryIds.add(recovery.id);
-        set((state) => {
-          const rawNodes = Array.isArray(canvas.nodes) ? (canvas.nodes as Node[]) : state.nodes;
-          const nodes = rawNodes.map((n) => {
-            const d = n.data as Record<string, unknown> | undefined;
-            if (d?.status === 'running' || d?.status === 'generating') {
-              return { ...n, data: { ...d, status: 'running', queuedAfterTimeout: true, error: undefined } };
-            }
-            return n;
-          });
-          const edges = sanitizeCanvasEdges(Array.isArray(canvas.edges) ? (canvas.edges as Edge[]) : state.edges);
-          // Older snapshots have no groups field — keep whatever is local then.
-          const groups = Array.isArray(canvas.groups) ? (canvas.groups as Group[]) : state.groups;
-          lastSavedCanvasSignature = canvasSignature(first.id, nodes, edges, groups);
-          const projectStateById = {
-            ...state.projectStateById,
-            [first.id]: createCanvasSnapshot(nodes, edges, groups),
-          };
-          return {
-            nodes,
-            edges,
-            groups,
-            activeProjectId: first.id,
-            activeBackendProjectId: first.id,
-            canvasRevision: Number.isSafeInteger(canvas.version) ? canvas.version : 0,
-            canvasHydrated: true, // backend canvas is now the source of truth → auto-save is safe
-            canvasSaveStatus: 'saved', canvasSaveError: null, canvasSaveConflict: false,
-            canvasRecovery: recovery, canvasRecoveryError: null,
-            projectStateById,
-            undoStack: [],
-            copiedCanvasSelection: null,
-          };
-        });
-      } catch {
-        // Canvas fetch failed (network / auth / 5xx). Leave activeBackendProjectId
-        // unset and canvasHydrated false so auto-save stays OFF — we must not
-        // overwrite the un-fetched backend snapshot with the stripped local one.
-      }
-    } catch {
-      // Not authenticated or network error — silently continue with local state.
+      const existing = get().backendProjects;
+      const projects = existing.length ? existing : await listProjects();
+      if (!current()) return;
+      if (existing !== projects) set({ backendProjects: projects });
+      const target = projects.find(p => p.id === get().activeBackendProjectId) ?? projects[0];
+      if (!target) throw new Error('暂无可用项目，请返回首页新建。');
+      await openCanvas(target.id, get, set, current, true);
+    } catch (error) {
+      if (current()) set({ canvasSaveError: `项目未加载：${error instanceof Error ? error.message : String(error)}` });
     } finally {
-      set({ backendSyncing: false });
+      if (current()) set({ backendSyncing: false });
     }
   },
 
   createBackendProject: async (name) => {
     if (get().backendSyncing) return null;
-    if (!await get().saveCanvasToBackend()) return null;
-    if (get().hasUnsavedCanvasChanges()) return null;
+    const current = captureAccount();
+    set({ backendSyncing: true });
     try {
+      if (!await get().saveCanvasToBackend() || !current() || get().hasUnsavedCanvasChanges()) return null;
       const project = await apiCreateProject(name);
+      if (!current()) return null;
+      if (get().hasUnsavedCanvasChanges() && (!await get().saveCanvasToBackend() || !current() || get().hasUnsavedCanvasChanges())) return null;
       const nodes: Node[] = [], edges: Edge[] = [], groups: Group[] = [];
       lastSavedCanvasSignature = canvasSignature(project.id, nodes, edges, groups);
       set((state) => ({
@@ -2901,7 +2975,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
         nodes,
         edges,
         groups,
-        undoStack: [],
+        undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [],
         copiedCanvasSelection: null,
         projectStateById: {
           ...syncActiveProjectState(state).projectStateById,
@@ -2911,80 +2985,61 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       return project;
     } catch {
       return null;
+    } finally {
+      if (current()) set({ backendSyncing: false });
     }
+  },
+
+  forgetDeletedProject: (id) => {
+    const key = JSON.stringify([storageUserId, taskAccountSession(), get().activeSpaceId, id]);
+    generationViews.get(key)?.background.dispose();
+    generationViews.delete(key);
+    savedCanvasVersions.delete(draftKey(id));
+    set(state => {
+      const { [id]: _deleted, ...projectStateById } = state.projectStateById;
+      const backendProjects = state.backendProjects.filter(project => project.id !== id);
+      if (id !== state.activeBackendProjectId) return { projectStateById, backendProjects };
+      lastSavedCanvasSignature = '';
+      return {
+        projectStateById, backendProjects,
+        activeBackendProjectId: null, activeProjectId: '', canvasHydrated: false, canvasRevision: 0,
+        nodes: [], edges: [], groups: [], undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [],
+        copiedCanvasSelection: null, canvasSaveStatus: 'idle', canvasSaveError: null, canvasSaveConflict: false,
+        canvasRecovery: null, canvasRecoveryError: null,
+      };
+    });
   },
 
   switchBackendProject: async (id) => {
     const outgoing = get();
-    if (id === outgoing.activeBackendProjectId && outgoing.canvasHydrated) return true;
     if (outgoing.backendSyncing) return false;
+    if (id === outgoing.activeBackendProjectId && outgoing.canvasHydrated) return true;
+    const current = captureAccount();
     set({ backendSyncing: true });
     try {
-      // Edits made while the first request was in flight also have to be saved.
       do {
-        if (!await get().saveCanvasToBackend()) return false;
+        if (!await get().saveCanvasToBackend() || !current()) return false;
       } while (get().hasUnsavedCanvasChanges());
-      set({ canvasHydrated: false });
-      const beforeLoad = get().projectStateById[id];
-      const [canvas, recovery] = await Promise.all([
-        getCanvas(id), readCanvasRecovery(storageUserId, id),
-      ]);
-      savedCanvasVersions.set(`${storageUserId}:${id}`, canvas.version);
-      if (recovery) protectedRecoveryIds.add(recovery.id);
-      const rawNodes = Array.isArray(canvas.nodes) ? (canvas.nodes as Node[]) : [];
-      const updatedDuringLoad = get().projectStateById[id];
-      const nodes = rawNodes.map((serverNode) => {
-        const n = updatedDuringLoad !== beforeLoad
-          ? updatedDuringLoad?.nodes.find(node => node.id === serverNode.id) ?? serverNode : serverNode;
-        const d = n.data as Record<string, unknown> | undefined;
-        if (d?.status === 'running' || d?.status === 'generating') {
-          return { ...n, data: { ...d, status: 'running', queuedAfterTimeout: true, error: undefined } };
-        }
-        return n;
-      });
-      const edges = sanitizeCanvasEdges(Array.isArray(canvas.edges) ? (canvas.edges as Edge[]) : []);
-      const groups = Array.isArray(canvas.groups) ? (canvas.groups as Group[]) : [];
-      lastSavedCanvasSignature = canvasSignature(id, nodes, edges, groups);
-      set((state) => {
-        const projectStateById = {
-          ...state.projectStateById,
-          [id]: createCanvasSnapshot(nodes, edges, groups),
-        };
-        return {
-          nodes,
-          edges,
-          groups,
-          undoStack: [],
-          copiedCanvasSelection: null,
-          activeProjectId: id,
-          activeBackendProjectId: id,
-          canvasRevision: Number.isSafeInteger(canvas.version) ? canvas.version : 0,
-          canvasHydrated: true,
-          canvasSaveStatus: 'saved', canvasSaveError: null, canvasSaveConflict: false,
-          canvasRecovery: recovery, canvasRecoveryError: null,
-          projectStateById,
-          ...syncActiveSpaceSnapshot(state, { projectStateById }),
-        };
-      });
-      return true;
+      return await openCanvas(id, get, set, current);
     } catch (error) {
-      // A failed target load must not discard or relabel the outgoing editor.
-      set({ canvasHydrated: outgoing.canvasHydrated, canvasSaveError: `项目未切换：${error instanceof Error ? error.message : String(error)}` });
+      if (current()) set({ canvasSaveError: `项目未切换：${error instanceof Error ? error.message : String(error)}` });
       return false;
     } finally {
-      set({ backendSyncing: false });
+      if (current()) set({ backendSyncing: false });
     }
   },
 
   reloadActiveCanvas: async () => {
+    const current = captureAccount();
     const id = get().activeBackendProjectId;
     if (!id || get().backendSyncing) return;
     const wasHydrated = get().canvasHydrated;
     set({ backendSyncing: true });
     try {
       if (canvasSaveInFlight) await canvasSaveInFlight;
+      if (!current()) return;
       if (get().hasUnsavedCanvasChanges()) {
-        if (!await get().saveCanvasRecovery()) return;
+        if (!await get().saveCanvasRecovery() || !current()) return;
         const draft = canvasDrafts.get(draftKey(id));
         if (draft) {
           protectedRecoveryIds.add(draft.snapshot.id);
@@ -2994,12 +3049,13 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       // No stale autosave may race the explicit server reload.
       set({ canvasHydrated: false });
       const canvas = await getCanvas(id);
-      if (get().activeBackendProjectId !== id) return;
+      if (!current() || get().activeBackendProjectId !== id) return;
+      savedCanvasVersions.set(draftKey(id), canvas.version);
       // Capture edits made during the fetch as well. saveCanvasRecovery does
       // not require hydration: it is a local backup, never a server write.
       while (canvasSignature(id, get().nodes, get().edges, get().groups) !== lastSavedCanvasSignature && !computeActiveProjectReadOnly(get())) {
         const before = get();
-        if (!await get().saveCanvasRecovery()) return;
+        if (!await get().saveCanvasRecovery() || !current()) return;
         const draft = canvasDrafts.get(draftKey(id));
         if (draft) { protectedRecoveryIds.add(draft.snapshot.id); set({ canvasRecovery: draft.snapshot }); }
         if (get().nodes === before.nodes && get().edges === before.edges && get().groups === before.groups) break;
@@ -3012,7 +3068,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       set((state) => {
         const projectStateById = { ...state.projectStateById, [id]: createCanvasSnapshot(nodes, edges, groups) };
         return {
-          nodes, edges, groups, undoStack: [], copiedCanvasSelection: null,
+          nodes, edges, groups, undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [], copiedCanvasSelection: null,
           canvasRevision: Number.isSafeInteger(canvas.version) ? canvas.version : 0,
           canvasHydrated: true, projectStateById,
           canvasSaveStatus: 'saved', canvasSaveError: null, canvasSaveConflict: false,
@@ -3020,9 +3076,9 @@ export const useStore = create<AppState>()(persist((set, get) => ({
         };
       });
     } catch (error) {
-      set({ canvasSaveStatus: 'error', canvasSaveError: `重新加载失败，当前编辑仍保留：${error instanceof Error ? error.message : String(error)}` });
+      if (current()) set({ canvasSaveStatus: 'error', canvasSaveError: `重新加载失败，当前编辑仍保留：${error instanceof Error ? error.message : String(error)}` });
     } finally {
-      set({ backendSyncing: false, canvasHydrated: get().canvasHydrated || wasHydrated });
+      if (current()) set({ backendSyncing: false, canvasHydrated: get().canvasHydrated || wasHydrated });
     }
   },
 
@@ -3033,11 +3089,13 @@ export const useStore = create<AppState>()(persist((set, get) => ({
   },
 
   saveCanvasRecovery: async () => {
+    const current = captureAccount();
     const state = get();
     if (!state.activeBackendProjectId || computeActiveProjectReadOnly(state)) return true;
     try {
       const draft = stageCanvasRecovery(state);
       const durable = await draft.persisted;
+      if (!current()) return false;
       if (get().activeBackendProjectId === state.activeBackendProjectId) {
         set({ canvasRecoveryError: durable ? null : recoveryFailureMessage,
           ...(get().canvasSaveConflict || get().canvasSaveStatus === 'error' ? { canvasRecovery: draft.snapshot } : {}) });
@@ -3050,6 +3108,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
   },
 
   prepareCanvasPageReload: async () => {
+    const current = captureAccount();
     // A frontend update must preserve work even if an ordinary PUT is still
     // in flight. Do not wait for that request or assume it will survive unload.
     while (get().hasUnsavedCanvasChanges()) {
@@ -3059,6 +3118,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       catch { set({ canvasRecoveryError: recoveryFailureMessage }); return false; }
       protectedRecoveryIds.add(draft.snapshot.id);
       const durable = await draft.persisted;
+      if (!current()) return false;
       set({ canvasRecovery: draft.snapshot, canvasRecoveryError: durable ? null : recoveryFailureMessage });
       if (!durable) return false;
       if (get().nodes === before.nodes && get().edges === before.edges && get().groups === before.groups) break;
@@ -3076,17 +3136,20 @@ export const useStore = create<AppState>()(persist((set, get) => ({
   },
 
   restoreCanvasRecoveryCopy: async () => {
+    const alive = captureAccount();
     const current = get();
     if (current.backendSyncing) return false;
     const snapshot = current.canvasSaveConflict && current.hasUnsavedCanvasChanges()
       ? recoverySnapshot(current) : current.canvasRecovery;
     if (!snapshot) return false;
     // A retained older draft must never displace newer edits without a backup.
-    if (current.hasUnsavedCanvasChanges() && !await current.saveCanvasRecovery()) return false;
     set({ backendSyncing: true });
     try {
+      if (current.hasUnsavedCanvasChanges() && (!await current.saveCanvasRecovery() || !alive())) return false;
       if (canvasSaveInFlight) await canvasSaveInFlight;
+      if (!alive()) return false;
       const project = await apiCreateProject(`${snapshot.projectName.slice(0, 70)}（恢复副本）`);
+      if (!alive()) return false;
       // Recovery is an editing operation. It must not restart copied jobs.
       const nodes = snapshot.nodes.map(node => {
         const data = node.data as Record<string, unknown>;
@@ -3096,7 +3159,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       });
       const saved = await saveCanvas(project.id, nodes, snapshot.edges, snapshot.groups, { expectedVersion: 0 });
       // Preserve edits made while the recovery copy was being uploaded, too.
-      if (!await get().prepareCanvasPageReload()) return false;
+      if (!alive() || !await get().prepareCanvasPageReload() || !alive()) return false;
       protectedRecoveryIds.add(snapshot.id);
       lastSavedCanvasSignature = canvasSignature(project.id, nodes, snapshot.edges, snapshot.groups);
       set(state => {
@@ -3105,30 +3168,36 @@ export const useStore = create<AppState>()(persist((set, get) => ({
         return { backendProjects: [project, ...state.backendProjects], activeProjectId: project.id,
           activeBackendProjectId: project.id, canvasRevision: saved.version, canvasHydrated: true,
           nodes, edges: snapshot.edges, groups: snapshot.groups, projectStateById,
-          undoStack: [], redoStack: [], copiedCanvasSelection: null,
+          undoStack: [], redoStack: [], activeRun: null, pendingRunConfirm: [], copiedCanvasSelection: null,
           canvasSaveStatus: 'saved', canvasSaveError: null, canvasSaveConflict: false,
           canvasRecovery: null, canvasRecoveryError: null,
           ...syncActiveSpaceSnapshot(state, { projectStateById }) };
       });
       return true;
     } catch (error) {
-      set({ canvasSaveError: `恢复副本失败，原画布与本地快照仍保留：${error instanceof Error ? error.message : String(error)}` });
+      if (alive()) set({ canvasSaveError: `恢复副本失败，原画布与本地快照仍保留：${error instanceof Error ? error.message : String(error)}` });
       return false;
-    } finally { set({ backendSyncing: false }); }
+    } finally { if (alive()) set({ backendSyncing: false }); }
   },
 
   saveCanvasToBackend: async (options) => {
+    const current = captureAccount();
     const initial = get();
     const projectId = initial.activeBackendProjectId;
     if (!projectId || !initial.canvasHydrated) return true;
     if (computeActiveProjectReadOnly(initial)) return true;
     const signature = canvasSignature(projectId, initial.nodes, initial.edges, initial.groups);
-    if (!options?.force && signature === lastSavedCanvasSignature) return true;
+    if (!options?.force && signature === lastSavedCanvasSignature) {
+      if (!canvasSaveInFlight) return true;
+      await canvasSaveInFlight;
+      if (!current() || get().activeBackendProjectId !== projectId) return false;
+      return get().saveCanvasToBackend(options);
+    }
     let draft: CanvasDraft;
     try { draft = stageCanvasRecovery(initial); }
     catch { set({ canvasRecoveryError: recoveryFailureMessage }); return false; }
     void draft.persisted.then(durable => {
-      if (get().activeBackendProjectId === projectId && !durable) set({ canvasRecoveryError: recoveryFailureMessage });
+      if (current() && get().activeBackendProjectId === projectId && !durable) set({ canvasRecoveryError: recoveryFailureMessage });
     });
     // A conflict cannot be fixed by retrying the old base version. Keep the
     // latest local draft until the user downloads, reloads, or makes a copy.
@@ -3138,7 +3207,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     }
     if (canvasSaveInFlight) {
       await canvasSaveInFlight;
-      if (get().activeBackendProjectId !== projectId) return false;
+      if (!current() || get().activeBackendProjectId !== projectId) return false;
       return get().saveCanvasToBackend(options);
     }
     const { nodes, edges, groups, canvasRevision: expectedVersion } = initial;
@@ -3147,6 +3216,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       try {
         const savedEdges = edges.map(({ selected: _selected, ...edge }) => edge);
         const savedCanvas = await saveCanvas(projectId, canvasNodesForSave(nodes), savedEdges, groups, { ...options, expectedVersion });
+        if (!current() || get().activeBackendProjectId !== projectId) return false;
         savedCanvasVersions.set(`${storageUserId}:${projectId}`, savedCanvas.version);
         lastSavedCanvasSignature = signature;
         if (get().activeBackendProjectId === projectId) {
@@ -3156,14 +3226,13 @@ export const useStore = create<AppState>()(persist((set, get) => ({
             ...(clean ? { canvasRecoveryError: null } : {}),
             ...(get().canvasRecovery?.id === draft.snapshot.id && !protectedRecoveryIds.has(draft.snapshot.id) ? { canvasRecovery: null } : {}) });
         }
-        await draft.persisted;
-        if (!protectedRecoveryIds.has(draft.snapshot.id)) await removeCanvasRecovery(draft.owner, draft.snapshot.id);
-        if (canvasDrafts.get(draftKey(projectId, draft.owner)) === draft) canvasDrafts.delete(draftKey(projectId, draft.owner));
+        await clearSavedDraft(draft);
         return true;
       } catch (err) {
-        if (get().activeBackendProjectId === projectId) {
+        if (current() && get().activeBackendProjectId === projectId) {
           const latest = stageCanvasRecovery(get());
           const durable = await latest.persisted;
+          if (!current() || get().activeBackendProjectId !== projectId) return false;
           set({ canvasSaveStatus: 'error', canvasSaveError: err instanceof Error ? err.message : String(err),
             canvasSaveConflict: err instanceof ApiClientError && err.status === 409,
             canvasRecovery: latest.snapshot, canvasRecoveryError: durable ? null : recoveryFailureMessage });
@@ -4194,8 +4263,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     const currentNode = state.nodes.find((n) => n.id === nodeId);
     if (!currentNode) return;
     const isRunContextCurrent = captureTaskContext(get);
-    const runKey = JSON.stringify([taskAccountSession(), storageUserId, state.activeSpaceId,
-      state.activeSpaceType, state.activeProjectId, state.activeBackendProjectId, nodeId]);
+    const runKey = generationKey(state, nodeId);
     const reportInputIssue = (error: string) => {
       // Inspecting a draft must not replace the state of an existing task.
       if (payload.checkOnly || currentNode.data.taskId && ['running', 'generating'].includes(String(currentNode.data.status))) {
@@ -4516,10 +4584,11 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     // runningStartedAt is persisted on the node so NodeLoadingTimer can
     // resume from the original start time after a page refresh (instead of
     // counting from 0 each mount).
+    if (serviceType === 'text') get().pushUndoSnapshot();
     const startedAt = Date.now();
     set((snapshot) => {
       const nodes = snapshot.nodes.map((node) => node.id === nodeId
-        ? { ...node, data: { ...node.data, status: 'running', generationOwnerId: storageUserId, error: undefined, lastGenerationError: undefined, lastGenerationFailedAt: undefined, taskId: undefined, queuedAfterTimeout: false, output: undefined, content: undefined, prompt: payload.prompt, resolvedPrompt, model: payload.model, runningStartedAt: startedAt } }
+        ? { ...node, data: { ...node.data, status: 'running', generationOwnerId: storageUserId, error: undefined, lastGenerationError: undefined, lastGenerationFailedAt: undefined, taskId: undefined, queuedAfterTimeout: false, ...(serviceType === 'text' ? {} : { output: undefined, content: undefined }), prompt: payload.prompt, resolvedPrompt, model: payload.model, runningStartedAt: startedAt } }
         : node);
       const projectStateById = syncActiveProjectState(snapshot, { nodes }).projectStateById;
       return {
@@ -4536,102 +4605,42 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     const aborter = new AbortController();
     runAborters[runKey] = aborter;
 
-    // ── Text nodes: token-by-token SSE streaming into data.content ──────────
-    // Text generation streams live via POST /api/app/text/stream instead of the
-    // task-queue apiGenerate path — reusing ALL pre-flight above (read-only,
-    // confirm, abort, and resolvedPrompt with @mention + upstream-text inlining).
-    // Writes bypass updateNodeData (which pushes an undo snapshot per call, and
-    // would flood the stack per token): one pushUndoSnapshot up-front makes the
-    // whole generation a single undo step, then a no-undo set streams tokens.
     if (serviceType === 'text') {
-      const streamTimeout = setTimeout(() => aborter.abort(), Math.max(generationTimeoutMs, 120000));
-      const streamWrite = (patch: Record<string, unknown>) => set((s) => {
-        if (!isCurrentRun()) return s;
-        const nodes = s.nodes.map((n) => (n.id === nodeId ? { ...n, data: { ...(n.data ?? {}), ...patch } } : n));
-        const projectStateById = syncActiveProjectState(s, { nodes }).projectStateById;
-        return { nodes, projectStateById, ...syncActiveSpaceSnapshot(s, { projectStateById }) };
-      });
-      const fail = (msg: string) => { if (isCurrentRun()) streamWrite({ status: 'error', error: msg }); };
-      const zhFail = () => (get().language === 'zh' ? '生成失败' : 'Generation failed');
-      get().pushUndoSnapshot();
-      streamWrite({ status: 'running', error: undefined });
-      let accum = '';
-      let lastFlush = 0;
-      let cleared = false;
+      const project = state.activeBackendProjectId ?? state.activeProjectId;
+      setTextPreview(project, nodeId);
+      const zh = get().language === 'zh';
+      let timedOut = false;
+      const timeout = setTimeout(() => { timedOut = true; aborter.abort(); }, Math.max(generationTimeoutMs, 120000));
+      const finish = (patch: Record<string, unknown>) => {
+        if (!isCurrentRun()) return;
+        set(snapshot => {
+          const nodes = snapshot.nodes.map(n => n.id === nodeId
+            ? { ...n, data: { ...n.data, ...patch, runningStartedAt: undefined } } : n);
+          const projectStateById = syncActiveProjectState(snapshot, { nodes }).projectStateById;
+          return { nodes, projectStateById, ...syncActiveSpaceSnapshot(snapshot, { projectStateById }),
+            activeRun: snapshot.activeRun?.nodeId === nodeId ? null : snapshot.activeRun };
+        });
+      };
       try {
-        // 视觉文本模型(如 qwen3.7-plus)才把连入的参考图一并发过去;纯文本模型
-        // (gpt/deepseek/qwen3.7-max…)不带图,后端仍走纯文本 content(零回归)。
-        const visionImages = requestTemplate?.supportsVision
-          ? referenceMedia.imageUrls
-          : [];
-        const resp = await generateStream({
+        const response = await generateStream({
           model: payload.model ?? '',
           prompt: resolvedPrompt,
           node_id: nodeId,
           project_id: state.activeBackendProjectId ?? undefined,
-          image_urls: visionImages.length > 0 ? visionImages : undefined,
+          image_urls: requestTemplate?.supportsVision && referenceMedia.imageUrls.length ? referenceMedia.imageUrls : undefined,
         }, aborter.signal);
-        if (!resp.ok) {
-          let msg = zhFail();
-          try { const j = await resp.json(); if (j?.error) msg = String(j.error); } catch { /* non-JSON */ }
-          if (resp.status === 402 && isCurrentRun()) toast.warning(msg, { id: 'insufficient-credits' });
-          fail(msg);
-          return;
-        }
-        const reader = resp.body?.getReader();
-        if (!reader) { fail(zhFail()); return; }
-        const decoder = new TextDecoder();
-        let buffer = '';
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (!isCurrentRun()) { try { await reader.cancel(); } catch { /* superseded */ } return; }
-          buffer += decoder.decode(value, { stream: true });
-          let sep = buffer.indexOf('\n\n');
-          while (sep >= 0) {
-            const frame = buffer.slice(0, sep);
-            buffer = buffer.slice(sep + 2);
-            sep = buffer.indexOf('\n\n');
-            const dataLine = frame.split('\n').find((l) => l.startsWith('data:'));
-            if (!dataLine) continue; // ": connected" / ": ping" comments
-            const data = dataLine.slice(5).trim();
-            if (!data) continue;
-            let evt: { type?: string; content?: string; message?: string };
-            try { evt = JSON.parse(data); } catch { continue; }
-            if (evt.type === 'token') {
-              // Clear the old body only when the first token actually arrives, so
-              // a 402/error never wipes existing content.
-              if (!cleared) { cleared = true; streamWrite({ content: '' }); }
-              accum += evt.content ?? '';
-              const now = Date.now();
-              if (now - lastFlush > 40 && isCurrentRun()) { lastFlush = now; streamWrite({ content: accum }); }
-            } else if (evt.type === 'done') {
-              if (isCurrentRun()) {
-                const finalContent = evt.content || accum;
-                // Empty result (provider returned nothing): keep the old content
-                // rather than wiping it to ''; just clear the running state.
-                if (finalContent) streamWrite({ content: finalContent, status: 'done' });
-                else { toast.warning(get().language === 'zh' ? '生成结果为空' : 'Empty result'); streamWrite({ status: undefined }); }
-              }
-              return;
-            } else if (evt.type === 'error') {
-              fail(evt.message || zhFail());
-              return;
-            }
-          }
-        }
-        // Stream closed without an explicit done/error frame → finalize with
-        // whatever accumulated; empty → preserve old content, just clear running.
-        if (isCurrentRun()) {
-          if (accum) streamWrite({ content: accum, status: 'done' });
-          else { toast.warning(get().language === 'zh' ? '生成结果为空' : 'Empty result'); streamWrite({ status: undefined }); }
-        }
+        const content = await readTextReply(response, isCurrentRun, value => setTextPreview(project, nodeId, value), zh);
+        if (aborter.signal.aborted) throw new Error('aborted');
+        if (content) finish({ status: 'done', content, error: undefined });
       } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
-        fail(err instanceof Error ? err.message : zhFail());
+        const cancelled = !timedOut && (aborter.signal.aborted || (err instanceof Error && err.name === 'AbortError'));
+        const error = timedOut ? (zh ? '生成超时，已保留原稿。' : 'Timed out. Your draft was retained.')
+          : err instanceof Error ? err.message : String(err);
+        finish({ status: cancelled ? 'cancelled' : 'error', error: cancelled ? undefined : error });
       } finally {
-        clearTimeout(streamTimeout);
+        clearTimeout(timeout);
         if (ownsRunToken()) {
+          setTextPreview(project, nodeId);
           delete runAborters[runKey];
           delete runTokens[runKey];
         }
@@ -4933,6 +4942,8 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     const node = get().nodes.find(item => item.id === nodeId);
     const taskId = typeof node?.data.taskId === 'string' ? node.data.taskId : '';
     if (!taskId) {
+      const stream = runAborters[generationKey(get(), nodeId)];
+      if (node?.type === 'textNode' && stream) { stream.abort(); return; }
       toast.info(get().language === 'zh' ? '正在确认任务编号，暂不能取消；任务仍会继续跟踪。' : 'Waiting for the server task ID. Task tracking remains active.');
       return;
     }
@@ -5051,16 +5062,11 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     return sanitizePersistedAppState(persistedState);
   },
   merge: (persistedState, currentState) => {
-    const changedAssetOwner = assetLibraryOwner !== storageUserId;
-    assetLibraryOwner = storageUserId;
+    const restored = persistedState && typeof persistedState === 'object'
+      ? sanitizePersistedAppState(persistedState as Partial<AppState>) : {};
     return {
-      ...currentState,
-      // A new account with no persisted library must not inherit the previous
-      // account's live assets. Existing per-user saved libraries still merge.
-      ...(changedAssetOwner ? { savedAssets: [], assetFolders: [], assetSync: { pending: 0, syncing: false, error: null } } : {}),
-      ...(persistedState && typeof persistedState === 'object'
-        ? sanitizePersistedAppState(persistedState as Partial<AppState>)
-        : {}),
+      ...currentState, ...Object.fromEntries(Object.entries(restored).filter(([, value]) => value !== undefined)),
+      canvasHydrated: false, backendSyncing: false, undoStack: [], redoStack: [],
     };
   },
   partialize: (state) => {
@@ -5124,16 +5130,3 @@ const unsubscribeTaskUpdates = subscribeTaskUpdates(task => {
   }
 });
 if (import.meta.hot) import.meta.hot.dispose(unsubscribeTaskUpdates);
-
-// Boot the recovery poller once the store exists. Safe to call before any
-// runNode: it just ticks every 8s and finds nothing to do until a node
-// hits 'running' state. After a page reload, any node that was running
-// at refresh time gets picked up automatically on the first tick.
-ensureTaskPollerStarted(useStore.getState, useStore.setState as never);
-// Open the SSE stream so completion events arrive in real time. The
-// poller still runs as a low-frequency reconciliation safety net.
-ensureTaskStreamStarted(useStore.getState, useStore.setState as never);
-// Re-bind any server-side in-flight tasks to their nodes (F10), covering
-// localStorage wipes / a different browser where the persisted node
-// snapshot no longer reflects what's actually running.
-void hydrateActiveTasks(useStore.getState, useStore.setState as never);

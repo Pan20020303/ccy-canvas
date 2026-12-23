@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useStore } from "./store";
 import { useCanvasThemeStyle } from "./use-canvas-theme";
 import { CanvasGenerationNotifications } from "./components/settings/CanvasPreferencesRuntime";
-import { listAppProviderConfigs } from "./api/providerConfigs";
+import { Link } from "react-router";
 import { AgentRunPanel } from "./components/AgentRunPanel";
 import { Canvas } from "./components/Canvas";
 import { Modals } from "./components/Modals";
@@ -13,7 +13,10 @@ import { Toolbar } from "./components/Toolbar";
 
 export const Workspace = () => {
   const canvasThemeStyle = useCanvasThemeStyle();
-  const setBackendModels = useStore((state) => state.setBackendModels);
+  const hydrated = useStore(state => state.canvasHydrated);
+  const syncing = useStore(state => state.backendSyncing);
+  const error = useStore(state => state.canvasSaveError);
+  const load = useStore(state => state.loadBackendProjects);
   const agentPanelOpen = useStore((state) => state.agentPanelOpen);
   const setAgentPanelOpen = useStore((state) => state.setAgentPanelOpen);
   const projectScope = useStore((state) => state.activeBackendProjectId || state.activeProjectId);
@@ -23,24 +26,20 @@ export const Workspace = () => {
   const agentPanelResizing = useStore((state) => state.agentPanelResizing);
 
   useEffect(() => {
-    let ignore = false;
+    if (!useStore.getState().canvasHydrated) void load();
+  }, [load]);
 
-    listAppProviderConfigs()
-      .then((configs) => {
-        if (!ignore) {
-          setBackendModels(configs);
-        }
-      })
-      .catch(() => {
-        if (!ignore) {
-          setBackendModels([]);
-        }
-      });
-
-    return () => {
-      ignore = true;
-    };
-  }, [setBackendModels]);
+  if (!hydrated && !syncing && error) {
+    return (
+      <div role="alert" className="flex h-screen flex-col items-center justify-center gap-4 bg-[#16181c] text-neutral-200">
+        <p>{error}</p>
+        <div className="flex gap-5 text-cyan-300">
+          <button type="button" onClick={() => void load()}>重新加载</button>
+          <Link to="/home">返回首页</Link>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

@@ -284,18 +284,8 @@ func (s *Service) generateVideoHopBase(ctx context.Context, pc *domain.ProviderC
 	if taskID == "" {
 		return nil, apperror.ProviderResponseFailure(resp.StatusCode, respBody, "模型服务未返回任务编号，无法查询生成进度，请检查渠道接口")
 	}
-	if s.repo != nil && req.GenerationLogID != "" {
-		providerID := ""
-		if pc != nil {
-			providerID = pc.ID
-		}
-		persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := s.repo.SetGenerationLogUpstreamTask(persistCtx, req.GenerationLogID, providerID, taskID); err != nil {
-			// Do not fail an already-paid generation because diagnostic recovery
-			// metadata could not be saved. The normal poll still proceeds.
-			fmt.Printf("[modelcatalog] failed to persist HopBase task id for log %s: %v\n", req.GenerationLogID, err)
-		}
-		cancel()
+	if pc != nil {
+		s.rememberProviderTask(req.GenerationLogID, pc.ID, taskID)
 	}
 	return s.pollHopBaseVideoTask(ctx, baseURL, apiKey, taskID)
 }

@@ -193,9 +193,7 @@ func (s *Service) generateVideoVisionular(ctx context.Context, pc *domain.Provid
 		"template_name": template, "storage_id": schema.Visionular.StorageID, "pipeline": schema.Visionular.Pipeline,
 		"extra_options": map[string]string{"session_id": sessionID},
 	})
-	client := safehttp.Client(45 * time.Second)
-	// Never follow redirects with vendor BasicAuth credentials.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := visionularTaskClient()
 	baseURL, err = visionularAPIBase(baseURL)
 	if err != nil {
 		return nil, err
@@ -209,6 +207,30 @@ func (s *Service) generateVideoVisionular(ctx context.Context, pc *domain.Provid
 		return nil, apperror.New(apperror.CodeInternal, "Visionular 未返回超分任务编号")
 	}
 	s.rememberProviderTask(req.GenerationLogID, pc.ID, taskID)
+	return pollVisionularTask(ctx, pc, baseURL, apiKey, taskID)
+}
+
+func visionularTaskClient() *http.Client {
+	client := safehttp.Client(45 * time.Second)
+	// Never follow redirects with vendor BasicAuth credentials.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
+}
+
+func pollVisionularTask(ctx context.Context, pc *domain.ProviderConfig, baseURL, apiKey, taskID string) (*GenerateResult, error) {
+	baseURL, err := visionularAPIBase(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	var schema struct {
+		Visionular struct {
+			OutputBaseURL string `json:"output_base_url"`
+		} `json:"visionular"`
+	}
+	if err := json.Unmarshal(pc.ParameterSchema, &schema); err != nil {
+		return nil, apperror.New(apperror.CodeInvalidInput, "Visionular 渠道配置无效，无法查询原任务")
+	}
+	client := visionularTaskClient()
 	queryURL := baseURL + "/query_task?" + url.Values{"task_id": {taskID}}.Encode()
 	failures := 0
 	for i := 0; i < videoPollMaxAttempts(); i++ {

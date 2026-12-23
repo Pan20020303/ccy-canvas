@@ -567,6 +567,9 @@ func (s *Service) generateVideoDashScope(ctx context.Context, pc *domain.Provide
 		return nil, apperror.ProviderResponseFailure(resp.StatusCode, respBody, "模型服务未返回任务编号，无法查询生成进度，请检查渠道接口")
 	}
 
+	if pc != nil {
+		s.rememberProviderTask(req.GenerationLogID, pc.ID, taskID)
+	}
 	return s.pollVideoDashScopeTask(ctx, baseURL, queryPath, apiKey, taskID)
 }
 

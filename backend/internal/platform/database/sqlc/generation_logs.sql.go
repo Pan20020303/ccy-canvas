@@ -315,16 +315,18 @@ SELECT DISTINCT ON (node_id)
 FROM generation_logs
 WHERE user_id = $1
   AND node_id = ANY($2::text[])
+  AND COALESCE(request_payload->>'project_id', request_payload->>'ProjectID', '') = $3::text
 ORDER BY node_id, created_at DESC
 `
 
 type GetLatestGenerationLogsForUserNodesParams struct {
-	UserID  pgtype.UUID `json:"user_id"`
-	NodeIDs []string    `json:"node_ids"`
+	UserID    pgtype.UUID `json:"user_id"`
+	NodeIDs   []string    `json:"node_ids"`
+	ProjectID string      `json:"project_id"`
 }
 
 func (q *Queries) GetLatestGenerationLogsForUserNodes(ctx context.Context, arg GetLatestGenerationLogsForUserNodesParams) ([]GenerationLog, error) {
-	rows, err := q.db.Query(ctx, getLatestGenerationLogsForUserNodes, arg.UserID, arg.NodeIDs)
+	rows, err := q.db.Query(ctx, getLatestGenerationLogsForUserNodes, arg.UserID, arg.NodeIDs, arg.ProjectID)
 	if err != nil {
 		return nil, err
 	}
@@ -357,13 +359,15 @@ func (q *Queries) GetLatestGenerationLogsForUserNodes(ctx context.Context, arg G
 }
 
 const getInflightGenerationLogByNode = `-- name: GetInflightGenerationLogByNode :one
-SELECT id, user_id, node_id, service_type, model, status, created_at
+SELECT id
 FROM generation_logs
 WHERE user_id = $1
   AND node_id = $2
   AND service_type = $3
   AND model = $4
   AND prompt = $5
+  AND COALESCE(request_payload->>'project_id', request_payload->>'ProjectID', '') = $6::text
+  AND request_payload->>'_generation_input_key' = $7::text
   AND status IN ('pending', 'queued', 'running', 'retrying')
 ORDER BY created_at DESC
 LIMIT 1
@@ -375,40 +379,14 @@ type GetInflightGenerationLogByNodeParams struct {
 	ServiceType string      `json:"service_type"`
 	Model       string      `json:"model"`
 	Prompt      string      `json:"prompt"`
+	ProjectID   string      `json:"project_id"`
+	InputKey    string      `json:"input_key"`
 }
 
-type GetInflightGenerationLogByNodeRow struct {
-	ID          pgtype.UUID        `json:"id"`
-	UserID      pgtype.UUID        `json:"user_id"`
-	NodeID      string             `json:"node_id"`
-	ServiceType string             `json:"service_type"`
-	Model       string             `json:"model"`
-	Status      string             `json:"status"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-}
-
-// 节点级在途去重：同一用户、同一节点、同一模型、同一提示词若已有在途任务
-// (pending/queued/running/retrying)，返回最近一条。用于挡「一段时间没返回就
-// 重发一条一样的请求」——图片/视频异步队列每次提交 request_id 都是新随机值，
-// 上面的 request_id 快路挡不住用户手动重发，这里按内容兜底避免重复 reserve/扣费。
-// 只匹配完全相同的请求（改提示词/换模型即视为新生成，不误挡 re-roll）。
-func (q *Queries) GetInflightGenerationLogByNode(ctx context.Context, arg GetInflightGenerationLogByNodeParams) (GetInflightGenerationLogByNodeRow, error) {
-	row := q.db.QueryRow(ctx, getInflightGenerationLogByNode,
-		arg.UserID,
-		arg.NodeID,
-		arg.ServiceType,
-		arg.Model,
-		arg.Prompt,
-	)
-	var i GetInflightGenerationLogByNodeRow
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.NodeID,
-		&i.ServiceType,
-		&i.Model,
-		&i.Status,
-		&i.CreatedAt,
-	)
-	return i, err
+func (q *Queries) GetInflightGenerationLogByNode(ctx context.Context, arg GetInflightGenerationLogByNodeParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getInflightGenerationLogByNode, arg.UserID, arg.NodeID,
+		arg.ServiceType, arg.Model, arg.Prompt, arg.ProjectID, arg.InputKey)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }

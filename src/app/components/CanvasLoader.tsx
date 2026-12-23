@@ -19,7 +19,7 @@ export function CanvasLoader() {
   const projectKey = useStore(projectKeyOf);
   const syncing = useStore(state => state.backendSyncing);
   const flowStore = useStoreApi();
-  const [visible, setVisible] = useState(true);
+  const [visible, setVisible] = useState(syncing);
   const [mounted, setMounted] = useState(true);
   const [progress, setProgress] = useState(0);
 
@@ -45,7 +45,9 @@ export function CanvasLoader() {
         frame = requestAnimationFrame(() => {
           if (controller.signal.aborted) return;
           const state = useStore.getState();
-          if (projectKeyOf(state) !== projectKey || state.backendSyncing) return;
+          if (projectKeyOf(state) !== projectKey || state.backendSyncing || state.canvasHydrated === false) return;
+          const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+          if (connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType ?? '')) return;
           const flow = flowStore.getState();
           // Moving/resizing the viewport makes the remaining entry candidates
           // stale. Stop this optional queue; visible nodes load themselves.
@@ -53,10 +55,12 @@ export function CanvasLoader() {
             if (next.width !== previous.width || next.height !== previous.height ||
               next.transform.some((value, index) => value !== previous.transform[index])) controller.abort();
           });
+          const requested = new Set(Array.from(document.images, image => image.currentSrc || image.src));
           const targets = collectImagePreloadTargets(state.nodes.map(node => {
             const internal = flow.nodeLookup.get(node.id);
             return { ...node, measured: internal?.measured ?? node.measured };
-          }), { x: flow.transform[0], y: flow.transform[1], zoom: flow.transform[2], width: flow.width, height: flow.height });
+          }), { x: flow.transform[0], y: flow.transform[1], zoom: flow.transform[2], width: flow.width, height: flow.height }, 8)
+            .filter(target => !requested.has(new URL(target.requestUrl, document.baseURI).href));
           for (const node of state.nodes) {
             const data = node.data;
             if (Number(data.mediaWidth) > 0 && Number(data.mediaHeight) > 0) {
@@ -64,7 +68,7 @@ export function CanvasLoader() {
             }
           }
           void runImagePreloadQueue(targets, {
-            signal: controller.signal,
+            signal: controller.signal, concurrency: 2,
             onLoaded: (target, dimensions) => {
               if (!target.measureOriginal || controller.signal.aborted) return;
               const current = useStore.getState();

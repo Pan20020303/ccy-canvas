@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { Navigate } from "react-router";
 
 import { useStore } from "../store";
@@ -29,5 +30,5 @@ export function ProtectedRoute({
     return <Navigate to="/home" replace />;
   }
 
-  return <>{children}</>;
+  return <Fragment key={user.id}>{children}</Fragment>;
 }

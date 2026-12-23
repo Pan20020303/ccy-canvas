@@ -67,3 +67,54 @@ it('limits simultaneous media requests to three and rejects oversized selections
  expect(r.succeeded).toBe(12);expect(peak).toBe(3);
  await expect(buildDownloadZip(Array.from({length:501},(_,i)=>item(String(i))),{signal:new AbortController().signal,onProgress:()=>{}})).rejects.toThrow('500');
 });
+
+it('keeps a progressing file alive beyond two minutes and verifies the zip',async()=>{
+ vi.useFakeTimers();
+ try{
+  const abort=new AbortController();
+  let live:AbortSignal|undefined;
+  vi.mocked(fetch).mockImplementation(async (_url,init)=>{
+   live=init!.signal!;
+   return new Response(new ReadableStream({
+    start(controller){
+     let n=0;
+     const timer=setInterval(()=>{
+      if(live?.aborted){clearInterval(timer);controller.error(live.reason);return;}
+      controller.enqueue(new Uint8Array([++n]));
+      if(n===7){clearInterval(timer);controller.close();}
+     },20000);
+    },
+   }),{headers:{'Content-Type':'video/mp4'}});
+  });
+  const result=buildDownloadZip([item('a','video')],{signal:abort.signal,onProgress:()=>{}});
+  await vi.advanceTimersByTimeAsync(130000);
+  expect(live?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(11000);
+  vi.useRealTimers();
+  const zip=await JSZip.loadAsync(await (await result).blob!.arrayBuffer());
+  expect(await zip.file('video/001-同名.mp4')!.async('uint8array')).toEqual(new Uint8Array([1,2,3,4,5,6,7]));
+ }finally{vi.useRealTimers();}
+});
+
+it('retries a truncated range without charging partial bytes twice',async()=>{
+ const mb=1024*1024;
+ const attempts:string[]=[];
+ vi.mocked(fetch).mockImplementation(async (_url,init)=>{
+  const headers=init!.headers as Record<string,string>;
+  const range=headers.Range;
+  const first=range.startsWith('bytes=0-');
+  if(!first)expect(headers['If-Range']).toBe('"v1"');
+  const failed=!first&&!attempts.includes(range);
+  attempts.push(range);
+  return new Response(new Uint8Array(first?mb:failed?1:2).fill(first?7:9),{
+    status:206,headers:{etag:'"v1"','Content-Type':'image/png',
+    'Content-Range':'bytes '+(first?'0-'+(mb-1):mb+'-'+(mb+1))+'/'+(mb+2)},
+  });
+ });
+ const result=await buildDownloadZip([item('a')],{signal:new AbortController().signal,maxBytes:mb+2,onProgress:()=>{}});
+ expect(attempts).toHaveLength(3);
+ const zip=await JSZip.loadAsync(await result.blob!.arrayBuffer());
+ const data=await zip.file('image/001-同名.png')!.async('uint8array');
+ expect(data.length).toBe(mb+2);
+ expect(data.slice(-3)).toEqual(new Uint8Array([7,9,9]));
+});

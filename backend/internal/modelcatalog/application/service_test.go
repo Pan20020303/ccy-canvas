@@ -54,11 +54,12 @@ func (t testAssetCacheTransport) RoundTrip(req *http.Request) (*http.Response, e
 			body = "fake video"
 		}
 		return &http.Response{
-			StatusCode: http.StatusOK,
-			Status:     "200 OK",
-			Header:     http.Header{"Content-Type": []string{contentType}},
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Request:    req,
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        http.Header{"Content-Type": []string{contentType}},
+			ContentLength: int64(len(body)),
+			Body:          io.NopCloser(strings.NewReader(body)),
+			Request:       req,
 		}, nil
 	default:
 		return t.base.RoundTrip(req)

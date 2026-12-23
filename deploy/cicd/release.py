@@ -2,6 +2,7 @@
 """Root-owned, restricted deployment gateway for the existing CCY systemd pair."""
 import fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -22,6 +23,14 @@ import zipfile
 CONFIG = Path('/etc/ccy-cicd.json')
 REVISION = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
+SNAPSHOT = re.compile(r'\d{8}T\d{6}(?:\.\d{6})?')
+BACKUP_CONFIG = {
+    '.env': '/opt/ccy-canvas/.env',
+    '.env.secondary': '/opt/ccy-canvas/.env.secondary',
+    'ccy-canvas.service': '/etc/systemd/system/ccy-canvas.service',
+    'ccy-canvas-secondary.service': '/etc/systemd/system/ccy-canvas-secondary.service',
+}
+SERVICES = {9090: 'ccy-canvas.service', 9091: 'ccy-canvas-secondary.service'}
 
 
 def run(arguments, **kwargs):
@@ -74,12 +83,13 @@ def probe_instance(port, revision, attempts=40):
     for _ in range(attempts):
         try:
             data = json.loads(fetch(f'http://127.0.0.1:{port}/api/health'))['data']
-            if data.get('status') != 'ok' or (revision != 'legacy' and data.get('version') != revision):
+            if data.get('status') != 'ok' or (revision not in (None, 'legacy') and data.get('version') != revision):
                 raise RuntimeError(f'Unexpected API revision on port {port}')
-            return
+            return data.get('version', 'legacy')
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             last = error
-            time.sleep(1)
+            if attempts > 1:
+                time.sleep(1)
     raise RuntimeError(f'Instance on {port} is unhealthy: {last}')
 
 
@@ -143,16 +153,37 @@ def restart(config, service):
     run(['systemctl', 'restart', service])
 
 
-def roll(config, target):
+def healthy_instances():
+    # The symlink is only a launch path. A half-finished roll may still have
+    # one old and one new process, so check the running processes themselves.
+    live = {}
+    for port in SERVICES:
+        try:
+            live[port] = probe_instance(port, None, attempts=1)
+        except RuntimeError:
+            event('instance_unavailable', port=port)
+    return live
+
+
+def roll(config, target, recovering=False):
     root = Path(config['root'])
-    symlink(root / 'current', target)
     revision = read(target / 'release.json')['commit']
-    route(config, primary=True, secondary=False)
-    restart(config, 'ccy-canvas-secondary.service')
-    probe_instance(9091, revision)
-    route(config, primary=False, secondary=True)
-    restart(config, 'ccy-canvas.service')
-    probe_instance(9090, revision)
+    live = healthy_instances()
+    if not live and not recovering:
+        raise RuntimeError('No healthy upstream to carry traffic during deployment')
+    symlink(root / 'current', target)
+    # Prefer an already-restored instance, otherwise preserve the surviving
+    # upstream. Never restart the last healthy server to repair its peer.
+    serving = next((p for p in live if live[p] == revision), next(iter(live), None))
+    order = (9090, 9091) if serving == 9091 else (9091, 9090)
+    for port in order:
+        if serving is not None:
+            route(config, primary=serving == 9090, secondary=serving == 9091)
+        # Bootstrap must restart legacy processes to pick up systemd drop-ins.
+        if revision == 'legacy' or live.get(port) != revision:
+            restart(config, SERVICES[port])
+        probe_instance(port, revision)
+        serving = port
     route(config)
     symlink(root / 'web', target)
     public_probe(config, revision)
@@ -170,13 +201,17 @@ def activate(config, target):
     try:
         roll(config, target)
     except BaseException:
-        roll(config, old)
+        roll(config, old, recovering=True)
         event('automatic_rollback_passed', release=old.name)
         raise
-    symlink(root / 'previous', old)
-    atomic_json(root / 'state.json', {'current': target.name, 'previous': old.name,
-                                     'commit': read(target / 'release.json')['commit']})
-    event('activation_passed', release=target.name, previous=old.name)
+    previous = old if accepted(old) else next((p for p in accepted_releases(root) if p != target), None)
+    if previous:
+        symlink(root / 'previous', previous)
+    else:
+        (root / 'previous').unlink(missing_ok=True)
+    atomic_json(root / 'state.json', {'current': target.name, 'previous': previous.name if previous else None,
+                                     'commit': read(target / 'release.json')['commit'], 'format': 2})
+    event('activation_passed', release=target.name, previous=previous.name if previous else None)
 
 
 def sql(config, query):
@@ -186,41 +221,73 @@ def sql(config, query):
     return response.stdout.strip()
 
 
+def verified_backups(root):
+    # Previous versions wrote a single dump checksum; new snapshots also
+    # verify the copied configuration. Never rotate unrelated folders.
+    snapshots = []
+    for path in root.iterdir():
+        if not SNAPSHOT.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            manifest = read(path / 'backup.json')
+            files = set(BACKUP_CONFIG) | {'nginx.conf'}
+            checksums = manifest.get('config')
+            if 'config' in manifest and (not isinstance(checksums, dict) or set(checksums) != files):
+                continue
+            if any(not (path / name).is_file() or (path / name).is_symlink()
+                   or (checksums and file_digest(path / name) != checksums[name]) for name in files):
+                continue
+            dump = path / 'database.dump'
+            if dump.is_file() and not dump.is_symlink() and dump.stat().st_size and file_digest(dump) == manifest['sha256']:
+                snapshots.append(path)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return sorted(snapshots, reverse=True)
+
+
 def backup(config):
     root = Path(config['backup_root'])
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    existing = sorted([p for p in root.iterdir() if p.is_dir() and (p / 'backup.json').is_file()], reverse=True)
+    existing = verified_backups(root)
     required = config.get('minimum_free_bytes', 1800 * 1024 * 1024)
     if existing:
         required = max(required, int((existing[0] / 'database.dump').stat().st_size * 1.15) + 250 * 1024 * 1024)
-    # Rotate only our verified snapshots, always preserving the latest verified
-    # backup while a replacement is created. Unrelated backups are untouched.
-    while shutil.disk_usage(root).free < required and len(existing) >= 2:
+    # An unsuccessful attempt must never consume either recovery slot.
+    while shutil.disk_usage(root).free < required and len(existing) > 2:
         oldest = existing.pop()
         if oldest.parent.resolve() == root.resolve():
             shutil.rmtree(oldest)
     if shutil.disk_usage(root).free < required:
         raise RuntimeError('Insufficient free space for a verified database backup')
-    destination = root / time.strftime('%Y%m%dT%H%M%S', time.gmtime())
-    destination.mkdir(mode=0o700)
-    dump = destination / 'database.dump'
-    with dump.open('wb') as output:
-        run(['docker', 'exec', config['postgres_container'], 'pg_dump', '-U', 'postgres', '-d', 'ccy_canvas', '-Fc'], stdout=output)
-    with dump.open('rb') as source:
-        run(['docker', 'exec', '-i', config['postgres_container'], 'pg_restore', '--list'],
-            stdin=source, stdout=subprocess.DEVNULL)
-    for name in ('.env', '.env.secondary'):
-        shutil.copy2(Path('/opt/ccy-canvas') / name, destination / name)
-    for name in ('ccy-canvas.service', 'ccy-canvas-secondary.service'):
-        shutil.copy2(Path('/etc/systemd/system') / name, destination / name)
-    shutil.copy2(config['nginx_file'], destination / 'nginx.conf')
-    atomic_json(destination / 'backup.json', {'sha256': file_digest(dump)})
-    event('backup_verified', directory=str(destination), bytes=dump.stat().st_size)
+    destination = root / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%f')
+    temporary = Path(tempfile.mkdtemp(prefix='.ccy-backup-', dir=root))
+    try:
+        dump = temporary / 'database.dump'
+        with dump.open('wb') as output:
+            run(['docker', 'exec', config['postgres_container'], 'pg_dump', '-U', 'postgres', '-d', 'ccy_canvas', '-Fc'], stdout=output)
+        with dump.open('rb') as source:
+            # Read all data blocks, not just the archive's table of contents.
+            run(['docker', 'exec', '-i', config['postgres_container'], 'pg_restore', '--file=/dev/null'],
+                stdin=source, stdout=subprocess.DEVNULL)
+        files = {**BACKUP_CONFIG, 'nginx.conf': config['nginx_file']}
+        for name, path in files.items():
+            shutil.copy2(path, temporary / name)
+        atomic_json(temporary / 'backup.json', {'sha256': file_digest(dump),
+                    'config': {name: file_digest(temporary / name) for name in files}})
+        temporary.rename(destination)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+    event('backup_verified', directory=str(destination), bytes=(destination / 'database.dump').stat().st_size)
     return destination
 
 
+def applied_migrations(config):
+    return json.loads(sql(config, "SELECT COALESCE(json_object_agg(name,sha256),'{}'::json) FROM public.ccy_deploy_migrations;"))
+
+
 def migrations(config, target):
-    applied = json.loads(sql(config, "SELECT COALESCE(json_object_agg(name,sha256),'{}'::json) FROM public.ccy_deploy_migrations;"))
+    applied = applied_migrations(config)
     files = {p.name: p for p in sorted((target / 'migrations').glob('*.sql'))}
     hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
     for name, digest in applied.items():
@@ -240,6 +307,89 @@ def migrations(config, target):
     statements += ['COMMIT;']
     sql(config, '\n'.join(statements))
     event('migrations_applied', names=pending)
+
+
+def release_metadata(target):
+    if target.is_symlink() or not target.is_dir():
+        raise RuntimeError('Release is not retained')
+    revision = 'legacy' if target.name == 'baseline' else target.name
+    if revision != 'legacy' and not REVISION.fullmatch(revision):
+        raise RuntimeError('Unexpected release name')
+    if any(read(path)['commit'] != revision for path in (target / 'release.json', target / 'dist/release.json')):
+        raise RuntimeError('Release revision mismatch')
+    digest = 'legacy' if revision == 'legacy' else (target / '.sha256').read_text().strip()
+    if revision != 'legacy' and not DIGEST.fullmatch(digest):
+        raise RuntimeError('Release checksum is missing')
+    schemas = {path.name: file_digest(path) for path in (target / 'migrations').glob('*.sql')}
+    if not schemas:
+        raise RuntimeError('Release has no migrations')
+    return {'commit': revision, 'sha256': digest, 'migrations': schemas}
+
+
+def accepted(target):
+    try:
+        return read(target / '.accepted.json') == release_metadata(target)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
+def accepted_releases(root):
+    return sorted((path for path in (root / 'releases').iterdir() if accepted(path)),
+                  key=lambda path: (path / '.accepted.json').stat().st_mtime_ns, reverse=True)
+
+
+def check_compatibility(config, metadata):
+    # Newer additive migrations may remain installed after an app rollback.
+    applied = applied_migrations(config)
+    for name, digest in metadata['migrations'].items():
+        if applied.get(name) != digest:
+            raise RuntimeError(f'Incompatible or missing migration: {name}')
+
+
+def upgrade_state(config):
+    # Older gateways wrote state only after all probes passed. Import only the
+    # recorded current/previous pair with matching pointers, never arbitrary
+    # SHA directories (failed candidates also existed in releases/).
+    root = Path(config['root'])
+    state = read(root / 'state.json')
+    if state.get('format') == 2:
+        return
+    for pointer in ('current', 'previous'):
+        if not state.get(pointer):
+            continue
+        target = (root / pointer).resolve(strict=True)
+        if target.parent != root / 'releases' or target.name != state[pointer]:
+            raise RuntimeError('Legacy state does not match release pointers')
+        metadata = release_metadata(target)
+        if pointer == 'current' and metadata['commit'] != state['commit']:
+            raise RuntimeError('Legacy release commit mismatch')
+        check_compatibility(config, metadata)
+        atomic_json(target / '.accepted.json', metadata)
+    atomic_json(root / 'state.json', {**state, 'format': 2})
+
+
+def confirm(config, revision):
+    root = Path(config['root'])
+    target = root / 'releases' / revision
+    if (root / 'current').resolve(strict=True) != target or (root / 'web').resolve(strict=True) != target:
+        raise RuntimeError('Only the active release can be confirmed')
+    if read(root / 'state.json')['commit'] != revision:
+        raise RuntimeError('Release activation has not completed')
+    metadata = release_metadata(target)
+    check_compatibility(config, metadata)
+    atomic_json(target / '.accepted.json', metadata)
+    event('deployment_passed', commit=revision)
+    prune(config)
+
+
+def rollback(config, revision):
+    root = Path(config['root'])
+    target = ((root / 'previous').resolve(strict=True) if revision == 'previous' else root / 'releases' / revision)
+    if target.parent != root / 'releases' or not accepted(target):
+        raise RuntimeError('Rollback requires a retained, successfully verified release')
+    check_compatibility(config, read(target / '.accepted.json'))
+    activate(config, target)
+    event('rollback_passed', release=target.name)
 
 
 def unpack(stream, destination, digest):
@@ -262,6 +412,8 @@ def unpack(stream, destination, digest):
             names = set()
             for member in members:
                 name = Path(member.name)
+                if name.parts and name.parts[0] in ('.accepted.json', '.accepted.next', '.sha256'):
+                    raise RuntimeError('Release cannot supply gateway-owned metadata')
                 if name.is_absolute() or '..' in name.parts or not (member.isdir() or member.isfile()):
                     raise RuntimeError('Unsafe archive member')
                 if name.as_posix() in names:
@@ -342,7 +494,7 @@ def download_artifact(url, destination):
     destination.seek(0)
 
 
-def pull(config, revision, digest, url):
+def pull(config, revision, digest, url, require_confirmation=False):
     with tempfile.TemporaryFile() as archive:
         download_artifact(url, archive)
         with zipfile.ZipFile(archive) as bundle:
@@ -355,10 +507,10 @@ def pull(config, revision, digest, url):
             if len(checksum) != 2 or checksum != [digest, 'release.tar.gz']:
                 raise RuntimeError('Artifact checksum metadata does not match the release')
             with bundle.open('release.tar.gz') as source:
-                deploy(config, revision, digest, source)
+                deploy(config, revision, digest, source, require_confirmation)
 
 
-def deploy(config, revision, digest, stream):
+def deploy(config, revision, digest, stream, require_confirmation=False):
     root = Path(config['root'])
     release = root / 'releases' / revision
     temporary = Path(tempfile.mkdtemp(prefix='.incoming-', dir=root / 'releases'))
@@ -370,19 +522,26 @@ def deploy(config, revision, digest, stream):
             raise RuntimeError('Backend is not a Linux ELF binary')
         if not (temporary / 'dist/index.html').is_file():
             raise RuntimeError('Frontend entry is missing')
-        if release.exists():
-            if (release / '.sha256').read_text().strip() != digest:
-                raise RuntimeError('Immutable release already exists with different contents')
-        else:
+        if release.exists() and (release / '.sha256').read_text().strip() != digest:
+            raise RuntimeError('Immutable release already exists with different contents')
+        candidate = release if release.exists() else temporary
+        snapshot = backup(config)
+        migrations(config, candidate)
+        # Keep immutable hashed assets from previous releases available to open tabs.
+        shutil.copytree(candidate / 'dist/assets', root / 'assets', dirs_exist_ok=True)
+        if candidate == temporary:
             (temporary / '.sha256').write_text(digest + '\n')
             temporary.rename(release)
-        snapshot = backup(config)
-        migrations(config, release)
-        # Keep immutable hashed assets from previous releases available to open tabs.
-        shutil.copytree(release / 'dist/assets', root / 'assets', dirs_exist_ok=True)
-        activate(config, release)
-        event('deployment_passed', commit=revision, backup=str(snapshot))
-        prune(config)
+        try:
+            activate(config, release)
+        except BaseException:
+            if candidate == temporary and all((root / pointer).resolve() != release for pointer in ('current', 'web', 'previous')):
+                shutil.rmtree(release)
+            raise
+        if require_confirmation:
+            event('awaiting_public_confirmation', commit=revision, backup=str(snapshot))
+        else:
+            confirm(config, revision)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
@@ -391,13 +550,19 @@ def deploy(config, revision, digest, stream):
 def prune(config):
     root = Path(config['root'])
     keep = {(root / name).resolve() for name in ('current', 'previous') if (root / name).exists()}
-    releases = sorted([p for p in (root / 'releases').iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith('.')],
-                      key=lambda p: p.stat().st_mtime, reverse=True)
+    releases = accepted_releases(root)
     keep.update(releases[:5])
+    # Include unconfirmed/legacy directories in cleanup only after a normal
+    # retention window. They must never displace a confirmed fallback.
+    others = sorted((path for path in (root / 'releases').iterdir()
+                     if REVISION.fullmatch(path.name) and not path.is_symlink() and path.is_dir()
+                     and (path / '.sha256').is_file() and path not in releases),
+                    key=lambda path: path.stat().st_mtime, reverse=True)
+    releases.extend(others[5:])
     for path in releases:
         if path not in keep and path.parent.resolve() == (root / 'releases').resolve():
             shutil.rmtree(path)
-    backups = sorted([p for p in Path(config['backup_root']).iterdir() if p.is_dir() and not p.is_symlink()], reverse=True)
+    backups = verified_backups(Path(config['backup_root']))
     for path in backups[2:]:
         if path.parent.resolve() == Path(config['backup_root']).resolve():
             shutil.rmtree(path)
@@ -413,13 +578,18 @@ def main():
     root = Path(config['root'])
     with open('/run/lock/ccy-cicd.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if command and command[0] in ('deploy', 'pull', 'rollback'):
+            upgrade_state(config)
         if len(command) == 3 and command[0] == 'deploy' and REVISION.fullmatch(command[1]) and DIGEST.fullmatch(command[2]):
             deploy(config, command[1], command[2], sys.stdin.buffer)
         elif len(command) == 3 and command[0] == 'pull' and REVISION.fullmatch(command[1]) and DIGEST.fullmatch(command[2]):
             payload = sys.stdin.buffer.read(16385)
             if len(payload) > 16384:
                 raise RuntimeError('Artifact request metadata is too large')
-            pull(config, command[1], command[2], json.loads(payload)['url'])
+            request = json.loads(payload)
+            pull(config, command[1], command[2], request['url'], request.get('require_confirmation') is True)
+        elif len(command) == 2 and command[0] == 'confirm' and REVISION.fullmatch(command[1]):
+            confirm(config, command[1])
         elif command == ['status']:
             target = (root / 'current').resolve(strict=True)
             revision = read(target / 'release.json')['commit']
@@ -428,13 +598,9 @@ def main():
             public_probe(config, revision)
             event('healthy', commit=revision, release=target.name)
         elif len(command) == 2 and command[0] == 'rollback' and (command[1] == 'previous' or REVISION.fullmatch(command[1])):
-            target = ((root / 'previous').resolve(strict=True) if command[1] == 'previous' else root / 'releases' / command[1])
-            if target.parent != root / 'releases' or not target.is_dir():
-                raise RuntimeError('Rollback release is not retained')
-            activate(config, target)
-            event('rollback_passed', release=target.name)
+            rollback(config, command[1])
         else:
-            raise SystemExit('Allowed: status | deploy/pull <commit> <sha256> | rollback <previous|commit>')
+            raise SystemExit('Allowed: status | deploy/pull <commit> <sha256> | confirm <commit> | rollback <previous|commit>')
 
 
 if __name__ == '__main__':

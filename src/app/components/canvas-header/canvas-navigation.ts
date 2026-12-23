@@ -1,3 +1,4 @@
+import { taskAccountSession } from '../../task-events';
 import { useStore } from '../../store';
 import { useAgentCanvasActivityStore } from '../agent/agent-canvas-activity';
 
@@ -36,21 +37,39 @@ export async function prepareCanvasNavigation(options?: { logout?: boolean }) {
   }
 }
 
+/** Never infer success from the previous document's hydration flag. */
+export async function openBackendCanvas(id: string) {
+  const session = taskAccountSession();
+  const state = useStore.getState();
+  if (state.backendSyncing) return false;
+  if (state.activeBackendProjectId !== id || !state.canvasHydrated) {
+    if (!await state.switchBackendProject(id)) return false;
+  }
+  const latest = useStore.getState();
+  return session === taskAccountSession() && !latest.backendSyncing
+    && latest.activeBackendProjectId === id && latest.canvasHydrated;
+}
+
 export async function switchHeaderProject(id: string, remote: boolean) {
   const before = useStore.getState();
+  const session = taskAccountSession();
   if (id === (remote ? before.activeBackendProjectId : before.activeProjectId) && (!remote || before.canvasHydrated)) return;
   await prepareCanvasNavigation();
+  if (session !== taskAccountSession()) return;
   if (!remote) { useStore.getState().switchProject(id); return; }
   const saved = useStore.getState();
-  const switched = await saved.switchBackendProject(id);
-  if (switched === false || !useStore.getState().canvasHydrated) {
+  if (!await openBackendCanvas(id)) {
     const latest = useStore.getState();
+    if (session !== taskAccountSession()) return;
+    if (latest.activeBackendProjectId !== id || latest.canvasHydrated || latest.backendSyncing) {
+      throw new Error('目标画布加载失败，已保留当前画布，请重试。');
+    }
     const restored = latest.projectStateById[saved.activeProjectId] ?? saved;
     useStore.setState({
       activeBackendProjectId: saved.activeBackendProjectId, activeProjectId: saved.activeProjectId,
       nodes: restored.nodes, edges: restored.edges, groups: restored.groups, canvasRevision: saved.canvasRevision,
       canvasHydrated: saved.canvasHydrated, canvasSaveStatus: saved.canvasSaveStatus,
-      canvasSaveError: saved.canvasSaveError, undoStack: saved.undoStack,
+      canvasSaveError: saved.canvasSaveError, undoStack: saved.undoStack, redoStack: saved.redoStack,
       projectStateById: latest.projectStateById, copiedCanvasSelection: saved.copiedCanvasSelection,
       activeRun: saved.activeRun && restored.nodes.some(n => n.id === saved.activeRun?.nodeId && ['running', 'generating'].includes(String(n.data.status))) ? saved.activeRun : null,
     });

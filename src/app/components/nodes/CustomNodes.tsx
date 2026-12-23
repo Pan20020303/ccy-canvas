@@ -1,4 +1,5 @@
 import { lazy, Suspense, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useTextPreview } from '../../text-generation';
 import { NodeErrorBanner } from './NodeErrorBanner';
 import { PromptMentionInput, type PromptInputHandle } from './PromptMentionInput';
 import { migrateMentionTags, promptMentionTrigger, replacePromptMention, resolvePromptMentions, wrapMentionTag, type PromptMention } from './prompt-mentions';
@@ -7683,14 +7684,16 @@ const ModeTextNode = ({ id, data: rawData, selected }: any) => {
   }, [id, updateNodeData]);
 
   // 文本节点的内容基准格式是 Markdown（LLM 产出基本就是 Markdown）。
-  const dataContent = String(data.content || '');
+  const project = useStore(s => s.activeBackendProjectId ?? s.activeProjectId);
+  const preview = useTextPreview(project, id);
+  const dataContent = preview ?? String(data.content || '');
   // 若正文正好是「剧本资产提取」吐出的 assetsList JSON，就转成分组表格展示。
   const extractedAssets = useMemo(() => parseAssetsList(dataContent), [dataContent]);
   // 只读展示 / 预览用的渲染 HTML（marked + DOMPurify）。按内容 memo，
   // 流式生成时每 ~40ms 才更新一次，渲染开销可忽略。
   const renderedHtml = useMemo(() => renderMarkdown(dataContent), [dataContent]);
-  // 生成中：streamWrite 每 ~40ms 直写 data.content，会和受控编辑 textarea 打架
-  // （清空/跳光标）。此时强制走「预览」看实时流，并禁用「编辑」入口。
+  // 流式预览独立于原稿，在生成完成后统一替换正文。
+  // 生成期间仅展示实时预览，禁用「编辑」入口。
   const isGenerating = data.status === 'running' || data.status === 'generating';
 
   // 每次关闭全屏都把「表格/原文」「预览/编辑」切回默认，下次打开不残留上次状态。
@@ -8055,7 +8058,7 @@ const ModeTextNode = ({ id, data: rawData, selected }: any) => {
                   className="prompt-editor-scroll rich-text-editor h-full w-full cursor-grab select-none overflow-auto bg-transparent p-2 text-sm text-neutral-100 outline-none active:cursor-grabbing [&_a]:pointer-events-none [&_a]:cursor-grab"
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
-                {!data.content ? (
+                {!dataContent ? (
                   <div className="canvas-node-placeholder pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-center">
                     <FileText className="h-6 w-6 text-neutral-600" />
                     <div className="text-sm text-neutral-400">{language === 'zh' ? '输入提示词生成文本' : 'Enter a prompt to generate text'}</div>

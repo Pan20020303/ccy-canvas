@@ -66,6 +66,18 @@ jobs:
           for file in backend/db/migrations/*.sql; do
             psql -X -h 127.0.0.1 -U postgres -d ccy_canvas -v ON_ERROR_STOP=1 -f "$file"
           done
+      - name: Rehearse restoring the custom-format backup into an isolated database
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          createdb ccy_restore_check
+          trap 'dropdb --if-exists ccy_restore_check' EXIT
+          docker exec "$PG_CONTAINER" pg_dump -U postgres -Fc -d ccy_canvas > /tmp/ccy-backup.dump
+          docker exec -i "$PG_CONTAINER" pg_restore --file=/dev/null < /tmp/ccy-backup.dump
+          docker exec -i "$PG_CONTAINER" pg_restore -U postgres --exit-on-error --single-transaction -d ccy_restore_check < /tmp/ccy-backup.dump
+          psql -X -v ON_ERROR_STOP=1 -d ccy_restore_check -c "SELECT status, asset_status, created_at FROM generation_logs LIMIT 1"
       - run: go test -race ./...
         working-directory: backend
       - run: go vet ./...
@@ -78,6 +90,7 @@ jobs:
           CCY_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef
           HTTP_ADDR: 127.0.0.1:18080
           REDIS_ADDR: 127.0.0.1:6379
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
           CGO_ENABLED: '0'
         run: |
           mkdir -p release/bin
@@ -98,6 +111,7 @@ jobs:
           data=json.load(open('/tmp/ccy-health.json'))['data']
           assert data['status']=='ok' and data['version']==os.environ['RELEASE_SHA']
           PY
+          python3 deploy/cicd/queue_smoke.py
       - uses: actions/upload-artifact@v4
         with:
           name: backend-${{ github.sha }}
@@ -201,10 +215,16 @@ jobs:
               if response.code!=302:raise
               url=response.headers['Location']
           print('::add-mask::'+url,flush=True)
-          subprocess.run(['ssh','-o','StrictHostKeyChecking=yes','-o','BatchMode=yes','-o','ConnectTimeout=15',
+          result=subprocess.run(['ssh','-o','StrictHostKeyChecking=yes','-o','BatchMode=yes','-o','ConnectTimeout=15',
               '-o','ServerAliveInterval=15','-p',os.environ['DEPLOY_PORT'],os.environ['DEPLOY_USER']+'@'+os.environ['DEPLOY_HOST'],
               'pull '+os.environ['RELEASE_SHA']+' '+os.environ['RELEASE_DIGEST']],
-              input=json.dumps({'url':url}).encode(),check=True)
+              input=json.dumps({'url':url,'require_confirmation':True}),text=True,stdout=subprocess.PIPE)
+          print(result.stdout,flush=True)
+          result.check_returncode()
+          # Older gateways ignore the extra payload field and have no confirm command.
+          for line in result.stdout.splitlines():
+              if line.startswith('{') and json.loads(line).get('event')=='awaiting_public_confirmation':
+                  with open(os.environ['GITHUB_OUTPUT'],'a') as outputs:print('confirm=true',file=outputs)
           PY
       - name: Verify from the public internet
         run: |
@@ -227,5 +247,14 @@ jobs:
       - name: Roll back failed public verification
         if: failure() && steps.publish.outcome == 'success'
         run: ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'rollback previous'
+      - name: Record verified release for future rollbacks
+        if: success() && steps.publish.outputs.confirm == 'true'
+        run: |
+          for attempt in 1 2 3; do
+            if ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "confirm $RELEASE_SHA"; then exit 0; fi
+            sleep 3
+          done
+          echo '::error::Public verification passed but recording the verified release failed. Retry this deployment.'
+          exit 1
       - if: always()
         run: rm -f ~/.ssh/id_ed25519

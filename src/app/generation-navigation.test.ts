@@ -23,7 +23,7 @@ const settle = async () => { for (let i=0;i<15;i++) await Promise.resolve(); };
 beforeEach(async () => {
   vi.resetModules(); vi.resetAllMocks(); vi.useFakeTimers();
   const local = new Map<string,string>();
-  vi.stubGlobal('localStorage', {getItem:(k:string)=>local.get(k)??null,setItem:(k:string,v:string)=>local.set(k,v),removeItem:(k:string)=>local.delete(k)});
+  vi.stubGlobal('localStorage', {get length(){return local.size;},key:(i:number)=>[...local.keys()][i]??null,getItem:(k:string)=>local.get(k)??null,setItem:(k:string,v:string)=>local.set(k,v),removeItem:(k:string)=>local.delete(k)});
   vi.stubGlobal('EventSource', class {onmessage=null; onopen=null; onerror=null; close() {} constructor() {eventSource=this;} });
   mocks.batch.mockResolvedValue([]); mocks.getTask.mockResolvedValue({...task(),status:'running',result_url:''}); mocks.history.mockResolvedValue({});
   canvases = new Map(['p1','p2'].map(id=>[id,{nodes:[node()],edges:[],groups:[],version:1}]));
@@ -32,6 +32,7 @@ beforeEach(async () => {
   });
   mocks.getCanvas.mockImplementation(async (id:string) => canvases.get(id));
   ({useStore,bindStorageToUser}=await import('./store'));
+  await bindStorageToUser('task-owner');
   useStore.setState({activeProjectId:'p1',activeBackendProjectId:'p1',canvasHydrated:true,backendSyncing:false,
     confirmBeforeGenerate:false,nodes:[node()],edges:[],groups:[],activeRun:null,
     backendProjects:['p1','p2'].map(id=>({id,name:id,created_at:'',updated_at:'',my_role:'creator'})),
@@ -137,5 +138,77 @@ describe('generation survives canvas navigation', () => {
     eventSource.onmessage?.({data:JSON.stringify({...task(),task_id:'task-p1'})});
     await vi.advanceTimersByTimeAsync(2100);
     expect(data('p1').url).toBe('/uploads/p1.png'); expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('后台保存失败'),expect.anything());
+  });
+});
+
+describe('text generation transactions', () => {
+  const begin = () => {
+    useStore.setState({nodes:[{...node('shared-id','textNode'),data:{content:'original'}}]});
+    return useStore.getState().runNode('shared-id',{prompt:'write',model:'deepseek-chat'});
+  };
+  const frame = (type:string, content:string) => 'data: '+JSON.stringify({type,content})+'\n\n';
+  it.each(['402', 'timeout', 'abort', 'disconnect', 'empty', 'error'])('keeps the old text on %s', async failure => {
+    if (failure === '402') mocks.stream.mockResolvedValue(Response.json({error:'credits'},{status:402}));
+    else if (failure === 'abort' || failure === 'timeout') {
+      mocks.stream.mockImplementation((_input, signal:AbortSignal) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('abort', 'AbortError')));
+      }));
+    }
+    else mocks.stream.mockResolvedValue(new Response(failure === 'empty' ? frame('done','') : frame('token','partial') + (failure === 'error' ? frame('error','') : '')));
+    const running = begin(); await settle();
+    if (failure === 'abort') await useStore.getState().cancelNode('shared-id');
+    if (failure === 'timeout') await vi.advanceTimersByTimeAsync(900000);
+    await running;
+    expect(useStore.getState().nodes[0].data.status).toBe(failure === 'abort' ? 'cancelled' : 'error');
+    expect(useStore.getState().nodes[0].data.content).toBe('original');
+    expect(useStore.getState().nodes[0].data.status).not.toBe('running');
+    expect(useStore.getState().activeRun).toBeNull();
+  });
+  it('commits only on done and restores the old text in one undo step',async()=>{
+    mocks.stream.mockResolvedValue(new Response(frame('token','draft')+frame('done','new')));
+    await begin();
+    expect(useStore.getState().nodes[0].data.content).toBe('new');
+    useStore.getState().undoCanvas();
+    expect(useStore.getState().nodes[0].data.content).toBe('original');
+    expect(useStore.getState().nodes[0].data.status).not.toBe('running');
+  });
+  it('never persists a working preview and resumes the live stream when returning before completion', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    mocks.stream.mockResolvedValue(new Response(new ReadableStream<Uint8Array>({start(c){controller=c;}})));
+    const run=begin(); await settle();
+    controller.enqueue(new TextEncoder().encode(frame('token','partial')));
+    await settle();
+    await useStore.getState().switchBackendProject('p2');
+    expect(canvases.get('p1')!.nodes[0].data).toMatchObject({ content:'original', status:'idle' });
+    await useStore.getState().switchBackendProject('p1');
+    expect(useStore.getState().nodes[0].data).toMatchObject({ content:'original', status:'running' });
+    controller.enqueue(new TextEncoder().encode(frame('done','confirmed'))); controller.close(); await run;
+    expect(useStore.getState().nodes[0].data).toMatchObject({ content:'confirmed', status:'done' });
+  });
+  it('keeps a recoverable background result after a failed write and drains it on retry', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    mocks.stream.mockResolvedValue(new Response(new ReadableStream<Uint8Array>({start(c){controller=c;}})));
+    const run=begin();await settle();await useStore.getState().switchBackendProject('p2');
+    controller.enqueue(new TextEncoder().encode(frame('done','recover me')));controller.close();await run;
+    mocks.save.mockRejectedValueOnce(new Error('offline'));
+    expect(await useStore.getState().switchBackendProject('p1')).toBe(false);
+    expect(useStore.getState().activeBackendProjectId).toBe('p2');
+    expect(data('p1').content).toBe('recover me');
+    const {readCanvasRecovery} = await import('./canvas-recovery');
+    expect((await readCanvasRecovery('task-owner', 'p1'))?.nodes[0].data.content).toBe('recover me');
+    expect(await useStore.getState().switchBackendProject('p1')).toBe(true);
+    expect(useStore.getState().nodes[0].data.content).toBe('recover me');
+    expect(await readCanvasRecovery('task-owner', 'p1')).toBeNull();
+  });
+  it.each([0, 1000])('keeps and persists a completed result when returning in %i ms',async delay=>{
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    mocks.stream.mockResolvedValue(new Response(new ReadableStream<Uint8Array>({start(c){controller=c;}})));
+    const run=begin();await settle();await useStore.getState().switchBackendProject('p2');
+    controller.enqueue(new TextEncoder().encode(frame('done','complete')));controller.close();await run;
+    await vi.advanceTimersByTimeAsync(delay);
+    await useStore.getState().switchBackendProject('p1');
+    expect(useStore.getState().nodes[0].data.content).toBe('complete');
+    expect(canvases.get('p1')!.nodes[0].data.content).toBe('complete');
+    expect(useStore.getState().hasUnsavedCanvasChanges()).toBe(false);
   });
 });

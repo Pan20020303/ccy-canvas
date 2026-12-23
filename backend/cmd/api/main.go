@@ -201,6 +201,7 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	router.Get("/api/health", readinessHandler(pool.Ping))
+	router.Get("/api/health/queue", queueHealthHandler(redisCache.Enabled(), redisCache.Ping, queueDiagnostics(pool)))
 
 	// File upload + static file serving.
 	workspacehttp.RegisterUploadRoutes(router, sessionManager)
@@ -303,6 +304,13 @@ func main() {
 					log.Printf("[tasks] reaper tick failed: %v", err)
 				}
 				cancel()
+				if durableTaskQueue.Enabled() {
+					transferCtx, stop := context.WithTimeout(shutdownCtx, 20*time.Second)
+					if err := durableTaskQueue.RecoverAssetTransfers(transferCtx, queries); err != nil {
+						log.Printf("[tasks] asset transfer recovery failed: %v", err)
+					}
+					stop()
+				}
 			}
 		}
 	}()
@@ -403,6 +411,7 @@ func (a taskQueueAdapter) Enqueue(ctx context.Context, p modelhttp.TaskGeneratio
 
 func (a taskQueueAdapter) EnqueueAssetPersist(ctx context.Context, p application.AssetPersistPayload) (string, error) {
 	return a.q.EnqueueAssetPersist(ctx, tasks.AssetPersistPayload{
+		ProjectID:   p.ProjectID,
 		LogID:       p.LogID,
 		UserID:      p.UserID,
 		NodeID:      p.NodeID,

@@ -228,14 +228,15 @@ func (w *Worker) handleGeneration(ctx context.Context, t *asynq.Task) error {
 	if err := json.Unmarshal(row.RequestPayload, &req); err != nil {
 		return fmt.Errorf("decode request_payload: %w: %w", err, asynq.SkipRetry)
 	}
-	restoreProviderCheckpoint(&req, row.RequestPayload)
-	// Ensure the worker knows which log row to update.
-	req.GenerationLogID = p.LogID
-	req.UserID = p.UserID
-	req.NodeID = p.NodeID
-	if guardErr := validateMidjourneyRedelivery(req, row.Status); guardErr != nil {
+	started := restoreProviderCheckpoint(&req, row.RequestPayload)
+	// Use the durable record for billing, event routing and recovery. Redis
+	// carries just a routing hint and may predate a migration or repair.
+	req.GenerationLogID, req.UserID, req.NodeID = row.ID.String(), row.UserID.String(), row.NodeID
+	req.ServiceType, req.Model = row.ServiceType, row.Model
+	p.ServiceType = row.ServiceType
+	if guardErr := validateMediaRedelivery(req, row.Status, started); guardErr != nil {
 		// If the process died before its paid-task checkpoint reached the DB,
-		// there is no safe way to infer whether HopBase accepted the POST.
+		// there is no safe way to infer whether the provider accepted the POST.
 		// Fail visibly instead of treating a redelivery as a fresh generation.
 		w.svc.FinalizeFailure(req, guardErr, elapsedSinceEnqueue(p))
 		return fmt.Errorf("%w: %w", guardErr, asynq.SkipRetry)
@@ -278,7 +279,7 @@ func (w *Worker) handleGeneration(ctx context.Context, t *asynq.Task) error {
 
 	// Competes atomically with queued cancellation. Never call a provider if
 	// cancellation won, or if the database cannot confirm execution ownership.
-	claimed, err := w.queries.ClaimGenerationExecution(ctx, logUUID)
+	claimed, err := w.queries.ClaimGenerationExecution(ctx, logUUID, req.UpstreamTaskID != "")
 	if err != nil {
 		return fmt.Errorf("claim generation execution: %w", err)
 	}
@@ -369,28 +370,51 @@ func (w *Worker) handleGeneration(ctx context.Context, t *asynq.Task) error {
 
 // Only the worker's database payload may supply recovery handles. The public
 // GenerateRequest JSON decoder deliberately ignores these internal fields.
-func restoreProviderCheckpoint(req *modelapp.GenerateRequest, payload []byte) {
+// Even a partial checkpoint is evidence that a submission may have started.
+func restoreProviderCheckpoint(req *modelapp.GenerateRequest, payload []byte) bool {
 	var checkpoint struct {
-		TaskID     string `json:"_upstream_task_id"`
-		ProviderID string `json:"_upstream_provider_id"`
+		StartedAt       string `json:"_execution_started_at"`
+		LegacyProjectID string `json:"ProjectID"`
+		TaskID          string `json:"_upstream_task_id"`
+		ProviderID      string `json:"_upstream_provider_id"`
+		Task            *struct {
+			TaskID     string `json:"task_id"`
+			ProviderID string `json:"provider_config_id"`
+		} `json:"_upstream_task"`
 	}
-	if json.Unmarshal(payload, &checkpoint) == nil && checkpoint.TaskID != "" && checkpoint.ProviderID != "" {
-		req.UpstreamTaskID = checkpoint.TaskID
-		req.UpstreamProviderID = checkpoint.ProviderID
-		req.ProviderConfigID = checkpoint.ProviderID
+	if json.Unmarshal(payload, &checkpoint) != nil {
+		return true
 	}
+	if req.ProjectID == "" {
+		req.ProjectID = checkpoint.LegacyProjectID
+	}
+	taskID, providerID := checkpoint.TaskID, checkpoint.ProviderID
+	if nested := checkpoint.Task; nested != nil {
+		// Never mix halves of distinct records, or guess between conflicting IDs.
+		if (taskID != "" || providerID != "") && (taskID != nested.TaskID || providerID != nested.ProviderID) {
+			return true
+		}
+		taskID, providerID = nested.TaskID, nested.ProviderID
+	}
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(providerID) == "" ||
+		(req.ProviderConfigID != "" && req.ProviderConfigID != providerID) {
+		return checkpoint.StartedAt != "" || checkpoint.Task != nil || taskID != "" || providerID != ""
+	}
+	req.UpstreamTaskID, req.UpstreamProviderID = taskID, providerID
+	req.ProviderConfigID = providerID
+	return true
 }
 
 func isMidjourneyRequest(req modelapp.GenerateRequest) bool {
 	return req.ServiceType == "image" && strings.EqualFold(strings.TrimSpace(req.Model), "midjourney-v8-2")
 }
 
-func validateMidjourneyRedelivery(req modelapp.GenerateRequest, status string) error {
-	if !isMidjourneyRequest(req) || (status != "running" && status != "retrying") {
+func validateMediaRedelivery(req modelapp.GenerateRequest, status string, started bool) error {
+	if !isMediaGeneration(req.ServiceType) || (!started && status != "running" && status != "retrying") {
 		return nil
 	}
 	if req.UpstreamTaskID == "" || req.UpstreamProviderID == "" {
-		return apperror.New(apperror.CodeInternal, "Midjourney 任务已开始，但原任务编号未能保存；已停止自动重试，请先核对上游任务，避免重复计费")
+		return apperror.New(apperror.CodeInvalidInput, "媒体任务已开始，但无法确认原任务编号或渠道。已停止自动重试，请先核对上游任务，避免重复计费")
 	}
 	return nil
 }
@@ -451,7 +475,25 @@ func (w *Worker) handleAssetPersist(ctx context.Context, t *asynq.Task) error {
 	if w.svc == nil {
 		return fmt.Errorf("modelcatalog service unavailable")
 	}
+	attempt, _ := asynq.GetRetryCount(ctx)
+	if w.queries != nil {
+		id, err := parseUUID(p.LogID)
+		if err != nil {
+			return asynq.SkipRetry
+		}
+		row, err := w.queries.LoadGenerationAsset(ctx, id)
+		if err != nil {
+			return err
+		}
+		if row.Status != "persisting" || row.CosKey != p.COSKey {
+			return nil
+		}
+		p.UserID, p.ProjectID, p.NodeID = row.UserID.String(), row.ProjectID, row.NodeID
+		p.ServiceType, p.StagingPath, p.StagingURL = row.ServiceType, row.StagingPath, row.StagingUrl
+		p.Retry = p.Retry || row.RetryCount > 0
+	}
 	err := w.svc.PromoteStagedAssetForLog(ctx, modelapp.AssetPersistPayload{
+		ProjectID: p.ProjectID, Retry: p.Retry || attempt > 0,
 		LogID:       p.LogID,
 		UserID:      p.UserID,
 		NodeID:      p.NodeID,
@@ -465,9 +507,12 @@ func (w *Worker) handleAssetPersist(ctx context.Context, t *asynq.Task) error {
 	if err == nil {
 		return nil
 	}
-	if time.Since(time.Unix(p.EnqueuedAt, 0)) >= 24*time.Hour {
+	maximum, hasLimit := asynq.GetMaxRetry(ctx)
+	if (hasLimit && attempt >= maximum) || (p.EnqueuedAt > 0 && time.Since(time.Unix(p.EnqueuedAt, 0)) >= 24*time.Hour) {
 		if logUUID, parseErr := parseUUID(p.LogID); parseErr == nil && w.queries != nil {
-			_ = w.queries.MarkGenerationLogAssetFailed(context.Background(), logUUID, "cos_failed", err.Error())
+			if dbErr := w.queries.MarkGenerationLogAssetFailed(ctx, logUUID, "cos_failed", "转存失败，已保留本地预览，请联系管理员恢复文件"); dbErr != nil {
+				return dbErr
+			}
 		}
 		return fmt.Errorf("asset persist window exhausted: %w: %w", err, asynq.SkipRetry)
 	}

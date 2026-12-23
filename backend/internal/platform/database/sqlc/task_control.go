@@ -216,12 +216,14 @@ func formatTaskUUID(id pgtype.UUID) string {
 }
 
 // The worker must not call the provider unless this atomic claim succeeds.
-// Running remains claimable for existing Asynq text retries; cancellation is
-// restricted to queued tasks without an execution marker, never those retries.
-func (q *Queries) ClaimGenerationExecution(ctx context.Context, id pgtype.UUID) (bool, error) {
+// Recheck at UPDATE time so two deliveries that both read 'queued' cannot
+// both submit. A running media task may only be reclaimed for read-only polling.
+func (q *Queries) ClaimGenerationExecution(ctx context.Context, id pgtype.UUID, resume bool) (bool, error) {
 	tag, err := q.db.Exec(ctx, `UPDATE generation_logs SET status='running',
 request_payload=COALESCE(request_payload,'{}'::jsonb) || jsonb_build_object('_execution_started_at',
 COALESCE(request_payload->>'_execution_started_at',NOW()::text))
-WHERE id=$1 AND status IN ('pending','queued','running','retrying')`, id)
+WHERE id=$1 AND status IN ('pending','queued','running','retrying')
+AND (service_type = 'text' OR $2::boolean OR
+     (status IN ('pending','queued') AND COALESCE(request_payload->>'_execution_started_at','')=''))`, id, resume)
 	return tag.RowsAffected() > 0, err
 }

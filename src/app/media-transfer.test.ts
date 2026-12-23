@@ -65,10 +65,10 @@ describe('verified media transfer', () => {
     await expect(fetchMediaBlob('/uploads/video.mp4', vi.fn())).rejects.toThrow('文件已变化');
   });
 
-  it('falls back to a single complete response for mutable unversioned media', async () => {
+  it.each(['', 'public, immutable'])('restarts unversioned media as a single response even with %s', async cache => {
     const bytes = fixture();
     const request = vi.fn(async (_: string, init: RequestInit) => {
-      if (init.headers) return rangeResponse(bytes, (init.headers as Record<string, string>).Range, { etag: '' });
+      if (init.headers) return rangeResponse(bytes, (init.headers as Record<string, string>).Range, { etag: '', 'cache-control': cache, 'last-modified': 'Wed, 21 Oct 2015 07:28:00 GMT' });
       return new Response(bytes, { headers: { 'content-type': 'video/mp4', 'content-length': String(bytes.length) } });
     });
     vi.stubGlobal('fetch', request);

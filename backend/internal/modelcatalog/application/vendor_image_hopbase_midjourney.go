@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -210,12 +209,8 @@ func (s *Service) generateImageHopBaseMidjourney(ctx context.Context, pc *domain
 	if json.Unmarshal(data, &submitted) != nil || strings.TrimSpace(submitted.ID) == "" {
 		return nil, apperror.ProviderResponseFailure(response.StatusCode, data, "Midjourney 未返回任务编号；请先检查上游任务，避免重复提交")
 	}
-	if s.repo != nil && pc != nil && req.GenerationLogID != "" {
-		persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := s.repo.SetGenerationLogUpstreamTask(persistCtx, req.GenerationLogID, pc.ID, submitted.ID); err != nil {
-			log.Printf("[midjourney] failed to save task checkpoint log=%s task=%s: %v", req.GenerationLogID, submitted.ID, err)
-		}
-		cancel()
+	if pc != nil {
+		s.rememberProviderTask(req.GenerationLogID, pc.ID, submitted.ID)
 	}
 	return s.pollHopBaseMidjourneyTask(ctx, baseURL, apiKey, submitted.ID)
 }

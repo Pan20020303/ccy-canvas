@@ -1,3 +1,4 @@
+import {fetchMediaBlob} from './media-transfer';
 import {extractOriginalMediaUrl,getReferencePayloadValue,toRenderableMediaUrl} from './reference-media';
 
 export type DownloadItem={id:string;name:string;url:string;kind:'image'|'video'|'audio'};
@@ -58,37 +59,31 @@ export async function buildDownloadZip(items:DownloadItem[],options:{
  const worker=async()=>{
   while(cursor<items.length&&!master.signal.aborted){
    const index=cursor++,item=items[index];let ownedBytes=0;
-   const controller=new AbortController(),abort=()=>controller.abort(master.signal.reason);
-   master.signal.addEventListener('abort',abort,{once:true});
-   const timer=setTimeout(()=>controller.abort(new Error('下载超时')),120000);
-   try{
-    const response=await fetch(toRenderableMediaUrl(item.url),{credentials:'include',signal:controller.signal});
-    if(!response.ok){void response.body?.cancel();throw new Error('HTTP '+response.status);}
-    const mime=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
-    if(mime&&mime!=='application/octet-stream'&&!/^(image|video|audio)\//.test(mime)){
-     void response.body?.cancel();throw new Error('服务器返回的不是媒体文件');
+   // Three active files share the same request budget as a single download.
+   // Keep each range retry local to its file, and count partial bytes too.
+   const checkSize=(n:number)=>{
+    if(n>maxBytes-bytes){
+     fatal=new BatchSizeError();
+     master.abort(fatal);
+     throw fatal;
     }
-    if(Number(response.headers.get('content-length'))>maxBytes-bytes){void response.body?.cancel();throw new BatchSizeError();}
-    if(!response.body)throw new Error('下载内容为空');
-    const reader=response.body.getReader(),chunks:Uint8Array[]=[];
-    try{
-     while(true){
-      controller.signal.throwIfAborted();
-      const chunk=await reader.read();if(chunk.done)break;
-      if(bytes+chunk.value.byteLength>maxBytes)throw new BatchSizeError();
-      ownedBytes+=chunk.value.byteLength;bytes+=chunk.value.byteLength;chunks.push(chunk.value);report();
-     }
-    }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
-    if(!ownedBytes)throw new Error('下载内容为空');
-    const content=new Uint8Array(ownedBytes);let offset=0;
-    for(const chunk of chunks){content.set(chunk,offset);offset+=chunk.byteLength;}
-    files[index]={name:downloadEntryName(item,index,mime),bytes:content};
+   };
+   try{
+    const blob=await fetchMediaBlob(toRenderableMediaUrl(item.url),()=>report(),{
+     signal:master.signal,parallelism:items.length===1?3:1,checkSize,
+     accountBytes(delta){
+      if(delta>0)checkSize(delta);
+      bytes+=delta;ownedBytes+=delta;
+     },
+    });
+    master.signal.throwIfAborted();
+    files[index]={name:downloadEntryName(item,index,blob.type),bytes:new Uint8Array(await blob.arrayBuffer())};
    }catch(error){
     bytes-=ownedBytes;
     if(error instanceof BatchSizeError){fatal=error;master.abort(error);}
-    else if(!master.signal.aborted)failed.push({item,reason:controller.signal.aborted?'下载超时':error instanceof Error?error.message:'下载失败'});
+    else if(!master.signal.aborted)failed.push({item,reason:error instanceof Error?error.message:'下载失败'});
    }finally{
-    clearTimeout(timer);master.signal.removeEventListener('abort',abort);done++;report(true);
+    done++;report(true);
    }
   }
  };

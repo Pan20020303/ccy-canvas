@@ -1,3 +1,4 @@
+import { sessionRequest } from "../session-request";
 import { apiClient, resolveApiUrl } from "./client";
 
 // ---------------------------------------------------------------------------
@@ -84,9 +85,7 @@ export type UploadData = {
 // Projects
 // ---------------------------------------------------------------------------
 
-export function listProjects(): Promise<BackendProject[]> {
-  return apiClient.get<BackendProject[]>("/api/app/projects");
-}
+export const listProjects = sessionRequest(() => apiClient.get<BackendProject[]>("/api/app/projects"));
 
 export function createProject(name: string): Promise<BackendProject> {
   return apiClient.post<BackendProject>("/api/app/projects", { name });

@@ -31,9 +31,9 @@ export function getTask(id: string): Promise<TaskItem> {
 /** Bulk: for each given canvas node id, return the most recent task row.
  *  The server caps the batch at 200; pass node ids beyond that across
  *  multiple calls if you have a very large canvas. */
-export function batchTasksByNodeIds(nodeIds: string[]): Promise<TaskItem[]> {
+export function batchTasksByNodeIds(nodeIds: string[], projectId?: string): Promise<TaskItem[]> {
   if (nodeIds.length === 0) return Promise.resolve([]);
-  return apiClient.post<TaskItem[]>("/api/app/tasks/batch", { node_ids: nodeIds });
+  return apiClient.post<TaskItem[]>("/api/app/tasks/batch", { node_ids: nodeIds, ...(projectId ? { project_id: projectId } : {}) });
 }
 
 /** The current user's still-in-flight generations (queued/running/...).

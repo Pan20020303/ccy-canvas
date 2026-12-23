@@ -247,13 +247,12 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 			strings.HasPrefix(sniffMediaType(target), "image/")
 
 		// Cache key is the STABLE public URL (+ thumb width), never the rotating
-		// presigned URL. Cache our own assets AND our OSS/COS-hosted media (which
-		// are ours too, just on the not-currently-configured backend).
+		// presigned URL. Resize support alone says nothing about ownership.
 		cacheKey := target
 		if useResize {
 			cacheKey = target + "|w=" + strconv.Itoa(width)
 		}
-		caching := cache != nil && (ourObject || supportsThumbnail(target))
+		caching := cache != nil && ourObject
 
 		// ① Cache hit — serve straight from local disk (Range via ServeContent).
 		if caching {
@@ -272,9 +271,9 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 			fetchURL = signed
 		}
 
-		client := safehttp.Client(60 * time.Second)
+		client := safehttp.Client(10 * time.Minute)
 		if ourObject {
-			client = safehttp.ClientForOwnedCloudURL(60*time.Second, signed)
+			client = safehttp.ClientForOwnedCloudURL(10*time.Minute, signed)
 		}
 		rangeHeader := r.Header.Get("Range")
 		// A browser probes videos with Range requests so it can decode the first
@@ -304,6 +303,9 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 				req.Header.Set("Accept", "image/*,video/*,audio/*,*/*;q=0.8")
 				if rng != "" {
 					req.Header.Set("Range", rng)
+					if v := r.Header.Get("If-Range"); v != "" {
+						req.Header.Set("If-Range", v)
+					}
 				}
 				resp, lastErr = client.Do(req)
 				if errors.Is(lastErr, safehttp.ErrBlockedTarget) {
@@ -453,12 +455,14 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 		// makes the browser reject any credentialed fetch (credentials:'include'
 		// + ACAO "*" is invalid), which is exactly how download / capture /
 		// re-upload calls to this proxy fail on the success path.
-		// ② Our content-addressed assets never change → immutable long cache;
-		// arbitrary passthrough URLs keep the conservative 1-day cache.
-		// Our OSS/COS-hosted media is content-addressed (immutable) too, even when
-		// ourObject is false because the configured backend differs from where the
-		// image currently lives (COS during the in-flight OSS migration).
-		w.Header().Set("Cache-Control", cacheControlFor(ourObject || supportsThumbnail(target)))
+		w.Header().Set("Cache-Control", cacheControlFor(ourObject))
+		if !localResize {
+			for _, field := range []string{"ETag", "Last-Modified"} {
+				if value := resp.Header.Get(field); value != "" {
+					w.Header().Set(field, value)
+				}
+			}
+		}
 		if cl := resp.Header.Get("Content-Length"); cl != "" {
 			w.Header().Set("Content-Length", cl)
 		}
@@ -476,15 +480,45 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 		// Cache misses stream to the browser and cache simultaneously. This must
 		// happen after response headers are prepared so first paint is not held
 		// hostage by a multi-megabyte image or video download.
-		if caching {
+		stream := &proxyBody{reader: body, remaining: proxyLimit}
+		if caching && resp.StatusCode == http.StatusOK {
 			w.Header().Set("X-Cache", "MISS")
-			if cerr := cache.storeWhileServing(cacheKey, ct, w, io.LimitReader(body, proxyLimit), resp.ContentLength); cerr != nil {
+			if cerr := cache.storeWhileServing(cacheKey, ct, w, stream, resp.ContentLength); cerr != nil {
 				log.Printf("[proxy-media] streaming cache fill failed: %v", cerr)
 			}
-			return
+		} else {
+			_, _ = io.Copy(w, stream)
 		}
-		io.Copy(w, io.LimitReader(body, proxyLimit))
+		// Once the headers have been written, only terminating the stream can
+		// signal failure to a client receiving a chunked response.
+		if stream.failed {
+			panic(http.ErrAbortHandler)
+		}
 	}
+}
+
+// A LimitReader alone would silently return EOF at the cap, letting a
+// truncated body become a permanent cache entry and a successful download.
+type proxyBody struct {
+	reader    io.Reader
+	remaining int64
+	failed    bool
+}
+
+func (r *proxyBody) Read(buf []byte) (int, error) {
+	if int64(len(buf)) > r.remaining+1 {
+		buf = buf[:r.remaining+1]
+	}
+	n, err := r.reader.Read(buf)
+	if int64(n) > r.remaining {
+		r.failed = true
+		return int(r.remaining), fmt.Errorf("media exceeds proxy size limit")
+	}
+	r.remaining -= int64(n)
+	if err != nil && err != io.EOF {
+		r.failed = true
+	}
+	return n, err
 }
 
 func resizeImageToJPEG(src io.Reader, maxWidth int) ([]byte, error) {

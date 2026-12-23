@@ -1,10 +1,12 @@
 import hashlib
+from contextlib import ExitStack
 import importlib.util
 import io
 import json
 from pathlib import Path
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
@@ -109,6 +111,12 @@ class ReleaseTests(unittest.TestCase):
                     release.unpack(io.BytesIO(data), Path(temporary), hashlib.sha256(data).hexdigest())
                 self.assertEqual(list(Path(temporary).iterdir()), [])
 
+    def test_archive_cannot_supply_its_own_acceptance_record(self):
+        data = self.bundle('./.accepted.json')
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(RuntimeError, 'gateway-owned'):
+                release.unpack(io.BytesIO(data), Path(temporary), hashlib.sha256(data).hexdigest())
+
     def test_packaged_binary_retains_execute_permission(self):
         data = self.bundle('./bin/ccy-canvas-api')
         with tempfile.TemporaryDirectory() as temporary:
@@ -141,6 +149,177 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(roll.call_args_list[0].args[1], new)
                 self.assertEqual(roll.call_args_list[1].args[1], old)
                 self.assertFalse((root / 'previous').exists())
+
+    def test_each_roll_failure_preserves_a_healthy_upstream_through_rollback(self):
+        for failure in ('restart-9091', 'restart-9090', 'probe-9091', 'probe-9090', 'public'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                root = Path(temporary).resolve()
+                old, new = root / 'releases/old', root / 'releases/new'
+                for path in [old, new]:
+                    path.mkdir(parents=True)
+                    (path / 'release.json').write_text(json.dumps({'commit': path.name}))
+                for pointer in ['current', 'web']:
+                    release.symlink(root / pointer, old)
+                running = {9090: 'old', 9091: 'old'}
+                active = {9090, 9091}
+                routes = []
+
+                def target():
+                    return (root / 'current').resolve().name
+
+                def route(config, primary=True, secondary=True):
+                    active.clear()
+                    if primary:
+                        active.add(9090)
+                    if secondary:
+                        active.add(9091)
+                    routes.append(active.copy())
+                    self.assertTrue(active)
+                    self.assertTrue(active <= running.keys(), routes)
+
+                def restart(config, service):
+                    port = next(p for p, s in release.SERVICES.items() if service == s)
+                    self.assertNotIn(port, active)
+                    running.pop(port, None)
+                    self.assertTrue(active & running.keys(), routes)
+                    if target() == 'new' and failure == f'restart-{port}':
+                        raise RuntimeError(failure)
+                    running[port] = target()
+
+                def probe(port, revision, attempts=40):
+                    if revision == 'new' and failure == f'probe-{port}':
+                        running.pop(port)
+                    if port not in running:
+                        raise RuntimeError(failure)
+                    if revision is not None:
+                        self.assertEqual(running[port], revision)
+                    return running[port]
+
+                def public(config, revision):
+                    if revision == 'new' and failure == 'public':
+                        raise RuntimeError(failure)
+
+                for name, fn in [('route', route), ('restart', restart), ('probe_instance', probe), ('public_probe', public)]:
+                    stack.enter_context(patch.object(release, name, fn))
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    release.activate({'root': str(root)}, new)
+                self.assertEqual(target(), 'old')
+                self.assertEqual((root / 'web').resolve(), old)
+                self.assertEqual(running, {9090: 'old', 9091: 'old'})
+                self.assertEqual(active, {9090, 9091})
+
+    def make_release(self, folder, revision):
+        for sub in ['bin', 'dist/assets', 'migrations']:
+            (folder / sub).mkdir(parents=True, exist_ok=True)
+        for sub in ['dist/release.json', 'release.json']:
+            (folder / sub).write_text(json.dumps({'commit': revision}))
+        (folder / 'bin/ccy-canvas-api').write_bytes(b'\x7fELF')
+        (folder / 'dist/index.html').write_text('index')
+        (folder / 'migrations/001_example.sql').write_text('SELECT 1;')
+        (folder / '.sha256').write_text('f' * 64)
+
+    def test_failed_or_unconfirmed_releases_cannot_be_selected_by_sha(self):
+        for failure in ('backup', 'migrations', 'activate', 'external'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                root = Path(temporary).resolve()
+                revision = 'b' * 40
+                (root / 'releases').mkdir()
+                config = {'root': str(root)}
+                stack.enter_context(patch.object(release, 'unpack', side_effect=lambda stream, path, digest: self.make_release(path, revision)))
+                for name in ('backup', 'migrations', 'activate'):
+                    stack.enter_context(patch.object(release, name, side_effect=RuntimeError(failure) if name == failure else None))
+                if failure == 'external':
+                    release.deploy(config, revision, 'f' * 64, None, require_confirmation=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, failure):
+                        release.deploy(config, revision, 'f' * 64, None, require_confirmation=True)
+                with self.assertRaisesRegex(RuntimeError, 'successfully verified'):
+                    release.rollback(config, revision)
+
+    def test_only_legacy_state_pair_imports_and_rollback_checks_migration_subset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            config = {'root': str(root)}
+            old, new, failed = [root / 'releases' / (letter * 40) for letter in 'abc']
+            for path in (old, new, failed):
+                self.make_release(path, path.name)
+            release.symlink(root / 'current', new)
+            release.symlink(root / 'previous', old)
+            release.atomic_json(root / 'state.json', {'current': new.name, 'previous': old.name, 'commit': new.name})
+            applied = release.release_metadata(old)['migrations']
+            with patch.object(release, 'applied_migrations', return_value={**applied, '002_added.sql': 'd' * 64}), patch.object(release, 'activate') as activate:
+                release.upgrade_state(config)
+                self.assertTrue(release.accepted(new))
+                self.assertFalse(release.accepted(failed))
+                release.rollback(config, 'previous')
+                activate.assert_called_once_with(config, old)
+                with self.assertRaises(RuntimeError):
+                    release.rollback(config, failed.name)
+            for ledger in ({}, {'001_example.sql': '0' * 64}):
+                with patch.object(release, 'applied_migrations', return_value=ledger), patch.object(release, 'activate') as activate:
+                    with self.assertRaisesRegex(RuntimeError, 'Incompatible'):
+                        release.rollback(config, old.name)
+                    activate.assert_not_called()
+
+    def test_confirmation_is_idempotent_and_bound_to_both_active_pointers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            config = {'root': str(root), 'backup_root': str(root / 'backups')}
+            (root / 'backups').mkdir()
+            target = root / 'releases' / ('c' * 40)
+            self.make_release(target, target.name)
+            release.symlink(root / 'current', target)
+            release.symlink(root / 'web', root)
+            release.atomic_json(root / 'state.json', {'format': 2, 'commit': target.name})
+            with self.assertRaisesRegex(RuntimeError, 'active release'):
+                release.confirm(config, target.name)
+            self.assertFalse(release.accepted(target))
+            release.symlink(root / 'web', target)
+            applied = release.release_metadata(target)['migrations']
+            with patch.object(release, 'applied_migrations', return_value=applied):
+                release.confirm(config, target.name)
+                release.confirm(config, target.name)
+            self.assertTrue(release.accepted(target))
+            (target / 'migrations/001_example.sql').write_text('SELECT 2;')
+            self.assertFalse(release.accepted(target))
+
+    def test_failed_backup_does_not_displace_verified_snapshots(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            (root / 'releases').mkdir()
+            source = root / 'source'
+            source.write_text('fixture')
+            backups = root / 'backups'
+            config = {'root': str(root), 'backup_root': str(backups), 'postgres_container': 'fixture', 'nginx_file': str(source)}
+
+            def postgres(args, **kwargs):
+                if 'pg_dump' in args:
+                    kwargs['stdout'].write(b'database fixture')
+                else:
+                    self.assertEqual(kwargs['stdin'].read(), b'database fixture')
+
+            stack.enter_context(patch.object(release, 'BACKUP_CONFIG', {name: str(source) for name in release.BACKUP_CONFIG}))
+            stack.enter_context(patch.object(release.shutil, 'disk_usage', return_value=SimpleNamespace(free=10**10)))
+            stack.enter_context(patch.object(release, 'run', side_effect=postgres))
+            a, b = release.backup(config), release.backup(config)
+            with patch.object(release.shutil, 'copy2', side_effect=OSError('interrupted')):
+                with self.assertRaisesRegex(OSError, 'interrupted'):
+                    release.backup(config)
+            self.assertEqual(set(backups.iterdir()), {a, b})
+            with patch.object(release.shutil, 'disk_usage', return_value=SimpleNamespace(free=0)):
+                with self.assertRaisesRegex(RuntimeError, 'Insufficient'):
+                    release.backup(config)
+            self.assertEqual(set(backups.iterdir()), {a, b})
+            for name in ['unrelated', '20990101T000000']:
+                (backups / name).mkdir()
+            c = release.backup(config)
+            release.prune(config)
+            self.assertEqual(release.verified_backups(backups), [c, b])
+            self.assertFalse(a.exists())
+            self.assertTrue((backups / 'unrelated').exists())
+            self.assertTrue((backups / '20990101T000000').exists())
+            (c / 'database.dump').write_bytes(b'truncated')
+            self.assertEqual(release.verified_backups(backups), [b])
 
     def test_unapproved_migration_is_not_executed(self):
         with tempfile.TemporaryDirectory() as temporary:

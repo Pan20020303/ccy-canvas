@@ -166,6 +166,8 @@ type Cache interface {
 }
 
 type AssetPersistPayload struct {
+	ProjectID   string
+	Retry       bool
 	LogID       string
 	UserID      string
 	NodeID      string
@@ -1148,8 +1150,9 @@ type GenerateRequest struct {
 
 // GenerateResult carries the generation result.
 type GenerateResult struct {
-	Type    string `json:"type"`    // "text" or "url"
-	Content string `json:"content"` // text content or image URL (first, for back-compat)
+	promotedPaths []string
+	Type          string `json:"type"`    // "text" or "url"
+	Content       string `json:"content"` // text content or image URL (first, for back-compat)
 	// ContentList carries ALL result URLs when a single generation yields
 	// multiple assets (e.g. wan2.7 组图 / n>1). Content == ContentList[0]. Empty
 	// for single-asset results; consumers should fall back to Content.
@@ -1338,14 +1341,7 @@ func providerSupportsCapability(c domain.ProviderConfig, serviceType string) boo
 // so the fallback loop in Generate doesn't have to duplicate it.
 func (s *Service) dispatchToVendor(ctx context.Context, c candidateChannel, req GenerateRequest) (*GenerateResult, error) {
 	if req.UpstreamTaskID != "" {
-		// Never send a paid-task recovery through a new adapter or channel.
-		if c.cfg == nil || c.cfg.ID != req.UpstreamProviderID || isTSProvider(c.cfg) || !isHopBaseProvider(c.cfg, c.baseURL) {
-			return nil, apperror.New(apperror.CodeInvalidInput, "原视频任务渠道已变更，请恢复原渠道后查询任务，避免重复生成")
-		}
-		if req.ServiceType == "image" && req.Model == hopBaseMidjourneyModel {
-			return s.pollHopBaseMidjourneyTask(ctx, c.baseURL, c.apiKey, req.UpstreamTaskID)
-		}
-		return s.pollHopBaseVideoTask(ctx, c.baseURL, c.apiKey, req.UpstreamTaskID)
+		return s.resumeProviderTask(ctx, c, req)
 	}
 	// NewAPI gateway fast path. When configured at boot, text generation
 	// bypasses the per-provider direct call and goes through the unified
@@ -1522,62 +1518,8 @@ func (s *Service) persistGeneratedAssetForResult(ctx context.Context, req Genera
 		return out, fmt.Errorf("asset persistence failed: Midjourney requires all 4 generated images, got %d", len(result.ContentList))
 	}
 
-	// Multi-asset results (wan2.7 组图 / n>1): re-host EVERY asset, not just the
-	// first — provider URLs expire in ~24h, so any entry left un-rehosted rots.
-	// Ordinary batches may drop an invalid secondary entry. Midjourney's paid
-	// group requires all four entries to be saved before reporting success.
-	// Object-store failures still retain readable local copies for every entry.
 	if len(result.ContentList) > 1 {
-		persisted := make([]string, 0, len(result.ContentList))
-		for i, raw := range result.ContentList {
-			u := strings.TrimSpace(raw)
-			if u == "" {
-				if strictBatch {
-					return out, fmt.Errorf("asset persistence failed: Midjourney image %d/4 is missing", i+1)
-				}
-				continue
-			}
-			staged, err := StageRemoteAssetWithProviderAuth(ctx, u, c.baseURL, c.apiKey)
-			if err != nil {
-				out.cacheHit = false
-				if i == 0 || strictBatch {
-					return out, fmt.Errorf("asset persistence failed: generated media could not be fetched: %w", err)
-				}
-				log.Printf("[modelcatalog] WARNING asset staging failed for log %s entry %d/%d; dropping invalid secondary result: %v", req.GenerationLogID, i+1, len(result.ContentList), err)
-				continue
-			}
-			if err := validateGeneratedAsset(staged, req.ServiceType); err != nil {
-				out.cacheHit = false
-				if i == 0 || strictBatch {
-					return out, fmt.Errorf("asset persistence failed: provider result is not valid %s media: %w", req.ServiceType, err)
-				}
-				log.Printf("[modelcatalog] WARNING invalid secondary media for log %s entry %d/%d; dropping result: %v", req.GenerationLogID, i+1, len(result.ContentList), err)
-				continue
-			}
-			if staged.LocalPath == "" {
-				persisted = append(persisted, staged.StagingURL)
-				continue
-			}
-			cachedURL, perr := PromoteStagedAssetToStore(ctx, staged)
-			if perr != nil {
-				out.cacheHit = false
-				persisted = append(persisted, staged.StagingURL)
-				log.Printf("[modelcatalog] WARNING COS promotion failed for log %s entry %d/%d; serving staged copy: %v", req.GenerationLogID, i+1, len(result.ContentList), perr)
-				continue
-			}
-			persisted = append(persisted, cachedURL)
-		}
-		if len(persisted) == 0 {
-			return out, fmt.Errorf("asset persistence failed: provider returned no readable media")
-		}
-		result.ContentList = persisted
-		// Keep Content in lockstep with the (possibly re-hosted) first entry so
-		// single-value consumers never see a URL the list no longer contains.
-		result.Content = result.ContentList[0]
-		if !out.cacheHit {
-			s.markGenerationAssetTemporary(req.GenerationLogID, nil)
-		}
-		return out, nil
+		return s.persistBatch(ctx, req, result, startedAt, c, strictBatch)
 	}
 	// Single-asset result: drop any 1-element ContentList so it can't drift out
 	// of sync with Content when the single-asset path below rewrites it.
@@ -1590,6 +1532,9 @@ func (s *Service) persistGeneratedAssetForResult(ctx context.Context, req Genera
 		return out, fmt.Errorf("asset persistence failed: generated media could not be fetched: %w", err)
 	}
 	if err := validateGeneratedAsset(staged, req.ServiceType); err != nil {
+		if staged.LocalPath != "" {
+			_ = os.Remove(staged.LocalPath)
+		}
 		out.cacheHit = false
 		return out, fmt.Errorf("asset persistence failed: provider result is not valid %s media: %w", req.ServiceType, err)
 	}
@@ -1611,22 +1556,30 @@ func (s *Service) persistGeneratedAssetForResult(ctx context.Context, req Genera
 	// configured store in the background. Callers without durable queue wiring
 	// (notably CLI/unit-test paths) retain the synchronous promotion fallback.
 	if s.repo != nil && s.assetQueue != nil && req.GenerationLogID != "" {
-		return s.queueStagedAssetPersistence(ctx, req, result, startedAt, staged, nil)
+		return s.queueStagedAssetPersistence(ctx, req, result, startedAt, staged)
 	}
-	cachedURL, err := PromoteStagedAssetToStore(ctx, staged)
+	cachedURL, err := uploadStagedAsset(ctx, staged)
 	if err == nil {
+		if cachedURL != staged.StagingURL {
+			result.promotedPaths = append(result.promotedPaths, staged.LocalPath)
+		}
 		result.Content = cachedURL
 		return out, nil
 	}
-	return s.queueStagedAssetPersistence(ctx, req, result, startedAt, staged, err)
+	// Without a queue, finish with the validated local copy. An unowned
+	// persisting row would otherwise leave clients polling forever.
+	result.Content = staged.StagingURL
+	out.cacheHit = false
+	log.Printf("[modelcatalog] local fallback for %s after promotion failure: %v", req.GenerationLogID, err)
+	return out, nil
 }
 
 // queueStagedAssetPersistence exposes the already-readable local staging URL
 // while object-store promotion continues asynchronously. The generation stays
 // in "persisting" so the recovery poller remains attached and can replace the
 // local URL with the final OSS/COS URL when the background worker succeeds.
-func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateRequest, result *GenerateResult, startedAt time.Time, staged StagedAsset, promotionErr error) (generatedAssetPersistenceOutcome, error) {
-	out := generatedAssetPersistenceOutcome{cacheHit: false, pending: true}
+func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateRequest, result *GenerateResult, startedAt time.Time, staged StagedAsset) (generatedAssetPersistenceOutcome, error) {
+	out := generatedAssetPersistenceOutcome{}
 	result.Content = staged.StagingURL
 	duration := time.Since(startedAt)
 	if s.repo != nil && req.GenerationLogID != "" {
@@ -1637,9 +1590,13 @@ func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateR
 			s.cache.Delete(ctx, generationTaskCacheKey(req.GenerationLogID))
 		}
 	}
+	out.pending = true
 	s.publishTaskEventWithStatus(req, result, nil, duration, "persisting")
 	if s.assetQueue != nil && req.GenerationLogID != "" {
-		_, qerr := s.assetQueue.EnqueueAssetPersist(context.Background(), AssetPersistPayload{
+		enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, qerr := s.assetQueue.EnqueueAssetPersist(enqueueCtx, AssetPersistPayload{
+			ProjectID:   req.ProjectID,
 			LogID:       req.GenerationLogID,
 			UserID:      req.UserID,
 			NodeID:      req.NodeID,
@@ -1652,11 +1609,6 @@ func (s *Service) queueStagedAssetPersistence(ctx context.Context, req GenerateR
 		if qerr != nil {
 			log.Printf("[modelcatalog] WARNING asset persist enqueue failed for log %s; staged file retained: %v", req.GenerationLogID, qerr)
 		}
-	}
-	if promotionErr != nil {
-		log.Printf("[modelcatalog] asset staged for log %s but object-store promotion failed; queued background persist: %v", req.GenerationLogID, promotionErr)
-	} else {
-		log.Printf("[modelcatalog] asset staged for log %s; queued non-blocking object-store promotion", req.GenerationLogID)
 	}
 	return out, nil
 }
@@ -1828,17 +1780,6 @@ func (s *Service) GenerateInline(ctx context.Context, req GenerateRequest) (*Gen
 	if assetOutcome.pending {
 		return result, nil
 	}
-	if false && result != nil && result.Type == "url" && result.Content != "" {
-		if cachedURL, cacheErr := PersistRemoteAsset(ctx, result.Content); cacheErr == nil {
-			result.Content = cachedURL
-		} else {
-			// F9: caching failed — we're keeping the provider's signed URL,
-			// which will 404 once it expires. Record cache_hit=false and log
-			// loudly so this asset rot is queryable + visible to ops.
-			cacheHit = false
-			log.Printf("[modelcatalog] WARNING asset cache failed for log %s, keeping ephemeral URL (may expire): %v", req.GenerationLogID, cacheErr)
-		}
-	}
 	duration := time.Since(startedAt)
 	// Gate the SSE push on a durable write (F8): if the DB write fails after
 	// a retry, don't publish 'success' — the recovery poller will reconcile
@@ -1896,40 +1837,6 @@ func (s *Service) persistTerminalFailure(logID, errMsg string, duration time.Dur
 		log.Printf("[modelcatalog] mark-failed write failed for log %s (attempt %d/2): %v", logID, attempt, err)
 	}
 	return false
-}
-
-func (s *Service) PromoteStagedAssetForLog(ctx context.Context, p AssetPersistPayload) error {
-	if p.LogID == "" {
-		return fmt.Errorf("missing generation log id")
-	}
-	staged := StagedAsset{
-		LocalPath:   p.StagingPath,
-		StagingURL:  p.StagingURL,
-		COSKey:      p.COSKey,
-		ContentType: p.ContentType,
-	}
-	cosURL, err := PromoteStagedAssetToStore(ctx, staged)
-	if err != nil {
-		if s.repo != nil {
-			_ = s.repo.MarkGenerationLogAssetFailed(context.Background(), p.LogID, "persisting", err.Error())
-		}
-		return err
-	}
-	if s.repo != nil {
-		if err := s.repo.MarkGenerationLogAssetReady(ctx, p.LogID, cosURL, 0); err != nil {
-			return err
-		}
-		if s.cache != nil {
-			s.cache.Delete(ctx, generationTaskCacheKey(p.LogID))
-		}
-	}
-	s.publishTaskEvent(GenerateRequest{
-		GenerationLogID: p.LogID,
-		UserID:          p.UserID,
-		NodeID:          p.NodeID,
-		ServiceType:     p.ServiceType,
-	}, &GenerateResult{Type: "url", Content: cosURL}, nil, 0)
-	return nil
 }
 
 // reaperFloor is the smallest per-type runtime budget; the reaper's DB
@@ -2020,6 +1927,7 @@ func (s *Service) ReapStaleGenerations(ctx context.Context) (int, error) {
 			GenerationLogID: row.ID,
 			UserID:          row.UserID,
 			NodeID:          row.NodeID,
+			ProjectID:       row.ProjectID,
 			ServiceType:     row.ServiceType,
 		}, nil, errors.New(msg), age)
 		// Refund the credits reserved for this abandoned task.
@@ -2087,6 +1995,7 @@ func (s *Service) runCandidateLoop(ctx context.Context, candidates []candidateCh
 // both attempts fail.
 func (s *Service) persistGenerationOutcome(logID string, result *GenerateResult, err error, duration time.Duration, cacheHit bool) error {
 	if logID == "" || s.repo == nil {
+		result.releaseStaging()
 		return nil
 	}
 
@@ -2122,6 +2031,9 @@ func (s *Service) persistGenerationOutcome(logID string, result *GenerateResult,
 		}
 		cancel()
 		if writeErr == nil {
+			if err == nil {
+				result.releaseStaging()
+			}
 			return nil
 		}
 		log.Printf("[modelcatalog] persist outcome failed for log %s (attempt %d/2, status=%s): %v", logID, attempt, status, writeErr)
