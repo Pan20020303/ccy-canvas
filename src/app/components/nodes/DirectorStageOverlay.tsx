@@ -15,6 +15,7 @@ import {
 import * as THREE from 'three';
 
 import { useStore, useActiveProjectReadOnly } from '../../store';
+import { DirectorHistory } from './director-history';
 import { compositionPreviews } from './director-composition';
 import { uploadFile } from '../../api/projects';
 import { generateStream } from '../../api/providerConfigs';
@@ -548,7 +549,6 @@ export function DirectorStageOverlay() {
 
   const [capturing, setCapturing] = useState(false);
 
-  // 派生节点 / 连线需要 store 的写口.
 
   const activeCamera = useMemo(() => cameras.find((c) => c.id === activeCameraId) ?? cameras[0], [cameras, activeCameraId]);
   const selectedActor = selection?.kind === 'actor' ? actors.find((a) => a.id === selection.id) : null;
@@ -906,75 +906,35 @@ export function DirectorStageOverlay() {
     );
   }, []);
 
-  /** ====== 舞台编辑撤销 / 重做 ======
-   *  快照 = { 演员, 道具, 机位, 活跃机位 }。状态变化 350ms 防抖入栈
-   *  (滑杆连续拖动合并成一步),undo/redo 应用时跳过入栈。 */
-  type StageSnapshot = {
-    actors: ActorTransform[];
-    stageProps: PropTransform[];
-    cameras: CameraSpec[];
-    activeCameraId: string;
-    stageSettings: StageSettings;
-    refLayer: ReferenceLayer | null;
-  };
-  const historyRef = useRef<{ past: StageSnapshot[]; future: StageSnapshot[] }>({ past: [], future: [] });
-  const presentRef = useRef<StageSnapshot | null>(null);
-  const applyingHistoryRef = useRef(false);
-  const [historyVersion, setHistoryVersion] = useState(0);
+  const sceneState = useMemo(() => ({actors, stageProps, cameras, activeCameraId, stageSettings, refLayer}),
+    [actors, stageProps, cameras, activeCameraId, stageSettings, refLayer]);
+  const [history] = useState(()=>new DirectorHistory(sceneState));
+  const [, refreshHistory] = useState(0);
+  React.useLayoutEffect(() => {
+    if (history.record(sceneState)) refreshHistory(v=>v+1);
+  }, [history, sceneState]);
 
-  useEffect(() => {
-    if (!nodeId) return;
-    const cur: StageSnapshot = { actors, stageProps, cameras, activeCameraId, stageSettings, refLayer };
-    if (!presentRef.current || applyingHistoryRef.current) {
-      applyingHistoryRef.current = false;
-      presentRef.current = cur;
-      return;
-    }
-    const t = window.setTimeout(() => {
-      if (presentRef.current && Object.entries(cur).some(([key,value]) => presentRef.current?.[key as keyof StageSnapshot] !== value)) {
-        historyRef.current.past.push(presentRef.current);
-        if (historyRef.current.past.length > 50) historyRef.current.past.shift();
-        historyRef.current.future = [];
-      }
-      presentRef.current = cur;
-      setHistoryVersion((v) => v + 1);
-    }, 350);
-    return () => window.clearTimeout(t);
-  }, [nodeId, actors, stageProps, cameras, activeCameraId, stageSettings, refLayer]);
-
-  const applySnapshot = useCallback((snap: StageSnapshot) => {
-    applyingHistoryRef.current = true;
+  const applySnapshot = useCallback((snap: typeof sceneState | undefined) => {
+    if (!snap) return;
     setStageSettings(snap.stageSettings);
     setRefLayer(snap.refLayer);
     setActors(snap.actors);
     setStageProps(snap.stageProps);
     setCameras(snap.cameras);
     setActiveCameraId(snap.activeCameraId);
-    setSelection(null); // 快照里可能没有当前选中的实体,直接清选
-    setHistoryVersion((v) => v + 1);
+    setSelection(null);
+    setConfirmStage('idle');
+    const camera = snap.cameras.find(c=>c.id===snap.activeCameraId);
+    const view = cameraControlsRef.current?.camera;
+    if (view && camera) {
+      view.fov = camera.fov;
+      view.updateProjectionMatrix();
+      setMainFov(camera.fov);
+    }
   }, []);
-
-  const undoStage = useCallback(() => {
-    const h = historyRef.current;
-    const prev = h.past.pop();
-    if (!prev || !presentRef.current) return;
-    h.future.push(presentRef.current);
-    presentRef.current = prev;
-    applySnapshot(prev);
-  }, [applySnapshot]);
-
-  const redoStage = useCallback(() => {
-    const h = historyRef.current;
-    const next = h.future.pop();
-    if (!next || !presentRef.current) return;
-    h.past.push(presentRef.current);
-    presentRef.current = next;
-    applySnapshot(next);
-  }, [applySnapshot]);
-
-  const canUndo = historyRef.current.past.length > 0;
-  const canRedo = historyRef.current.future.length > 0;
-  void historyVersion; // 只为触发重渲染刷新 canUndo/canRedo
+  const undoStage = useCallback(()=>applySnapshot(history.undo()),[applySnapshot,history]);
+  const redoStage = useCallback(()=>applySnapshot(history.redo()),[applySnapshot,history]);
+  const {canUndo,canRedo} = history;
 
   /** 俯视(T) / 正面(Y) —— 参考的视角快切。 */
   const viewTop = useCallback(() => {
@@ -1033,7 +993,7 @@ export function DirectorStageOverlay() {
   }, [nodeId]);
 
   const discardChanges = useCallback(() => {
-    if (!capturing) close();
+    if (!capturing && !saving.current) close();
   }, [capturing, close]);
 
   /** AI识图弹窗「生成站位参考」:把上传图设为站位参考层;覆盖模式额外
@@ -1082,7 +1042,7 @@ export function DirectorStageOverlay() {
 
   /** 图片 → 视觉模型识别人物站位/道具 → 摆上舞台。
    *  overwrite=true 时替换现有演员/道具;false(插入)时追加。
-   *  放置走 setActors/setStageProps —— 350ms 防抖历史自动入栈,可 undo。 */
+   *  放置走 setActors/setStageProps —— 编辑历史自动入栈,可 undo。 */
   const runBlockingRecognition = useCallback(async (image: string, imgW: number, imgH: number, overwrite: boolean, signal: AbortSignal) => {
     const isZh = useStore.getState().language === 'zh';
     const model = pickVisionModel(useStore.getState().backendModels);
@@ -1178,11 +1138,12 @@ export function DirectorStageOverlay() {
   const [livePreview, setLivePreview] = useState<string | null>(null);
   useEffect(() => {
     if (!previewCam || capturing) return;
+    let lastTime = -1;
     let cancelled = false;
     const tick = () => {
-      if (cancelled) return;
+      if (cancelled || document.hidden || lastTime === clock.current.seconds) return;
       const img = specCaptureRef.current?.(previewCam, { longSide: 384 });
-      if (img) setLivePreview(img);
+      if (img) { lastTime = clock.current.seconds; setLivePreview(img); }
     };
     // 等 Canvas 首帧再抓第一张,之后定时刷新。
     const t0 = window.setTimeout(tick, 80);
@@ -1192,7 +1153,7 @@ export function DirectorStageOverlay() {
       window.clearTimeout(t0);
       window.clearInterval(iv);
     };
-  }, [previewCam, capturing, stageSettings]);
+  }, [previewCam, capturing, sceneState, clips, modelFailed]);
 
   useEffect(() => {
     if (!nodeId) return;
@@ -1337,6 +1298,14 @@ export function DirectorStageOverlay() {
     // W/E/S 不再切换 Gizmo 模式(与移动键冲突),模式走底部按钮。
     const onKey = (e: KeyboardEvent) => {
       if (saving.current) return;
+      if (aiVisionOpen || helpOpen || envPopover) {
+        if (e.key === 'Escape') {
+          setAiVisionOpen(false);
+          setHelpOpen(false);
+          setEnvPopover(null);
+        }
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const k = e.key.toLowerCase();
       // Ctrl/⌘ 组合只处理撤销重做,其余(复制/刷新等)放行浏览器默认 ——
@@ -1354,6 +1323,7 @@ export function DirectorStageOverlay() {
       }
       if (k === 'escape') {
         if (selection) onDeselect();
+        else if (confirmStage === 'armed') setConfirmStage('idle');
         else discardChanges();
         return;
       }
@@ -1391,7 +1361,7 @@ export function DirectorStageOverlay() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [nodeId, selection, discardChanges, onDeselect, applyViewToCamera, activeCameraId, focusSelection, resetView, adjustFov, removeActor, removeCamera, removeProp, undoStage, redoStage, viewTop, viewFront]);
+  }, [nodeId, aiVisionOpen, helpOpen, envPopover, confirmStage, selection, discardChanges, onDeselect, applyViewToCamera, activeCameraId, focusSelection, resetView, adjustFov, removeActor, removeCamera, removeProp, undoStage, redoStage, viewTop, viewFront]);
 
   if (!nodeId || !node) return null;
 
@@ -1524,7 +1494,8 @@ export function DirectorStageOverlay() {
               />
             ) : null}
           </Suspense>
-          <CameraControls ref={cameraControlsRef} makeDefault />
+          <CameraControls ref={cameraControlsRef} makeDefault
+            onControlStart={()=>{ if (confirmStage === 'armed') setConfirmStage('idle'); }} />
           <FlyBridge keysRef={flyKeysRef} controlsRef={cameraControlsRef} />
           <SceneBridge sceneRef={sceneRootRef} />
           <CaptureBridge
@@ -2015,7 +1986,7 @@ export function DirectorStageOverlay() {
 }
 
 /** ============================================================
- *  ActorPanel —— 选中演员时右侧弹出的「属性 / 姿势」双 Tab 面板
+ *  ActorPanel —— 选中演员时右侧的属性、姿势和动作面板
  *  ============================================================ */
 
 function ActorPanel({
@@ -2036,7 +2007,7 @@ function ActorPanel({
   const [poseTab, setPoseTab] = useState<'preset' | 'manual'>('preset');
 
   return (
-    <div className="absolute right-4 top-14 z-30 flex max-h-[calc(59%-5rem)] w-[280px] overflow-y-auto flex-col gap-2 rounded-md border border-white/12 bg-black/80 p-3 backdrop-blur-xl">
+    <div className="absolute right-4 top-14 z-30 flex max-h-[calc(59%-5rem)] w-[280px] flex-col gap-2 rounded-md border border-white/12 bg-black/80 p-3 backdrop-blur-xl">
       {/* Tab header. */}
       <div className="flex items-center gap-2 border-b border-white/[0.06] pb-2">
         <button
@@ -2068,6 +2039,7 @@ function ActorPanel({
         </button>
       </div>
 
+      <div key={mainTab} className="min-h-0 overflow-y-auto">
       {mainTab === 'motion'
         ? <MotionPicker clips={clips} unavailable={unavailable} value={actor.motion} zh={language==='zh'}
           onChange={motion => {
@@ -2091,8 +2063,9 @@ function ActorPanel({
           />
       }
 
+      </div>
       {/* 底部:复制 / 删除 - 不论哪个 tab 都常驻. */}
-      <div className="mt-1 grid grid-cols-2 gap-2 border-t border-white/[0.06] pt-2">
+      <div className="mt-1 grid shrink-0 grid-cols-2 gap-2 border-t border-white/[0.06] pt-2">
         <button
           type="button"
           onClick={onDuplicate}
@@ -2749,7 +2722,7 @@ function StageHelpPanel({ onClose }: { onClose: () => void }) {
       <Section title={zh ? '机位' : 'Cameras'}>
         <Row label={zh ? '应用当前视角到机位' : 'Apply view to camera'} keys={<Key>C</Key>} />
         <Row label={zh ? '确认构图 · 派生预览' : 'Confirm & derive previews'} keys={<Key>{zh ? '确认构图 ×2' : 'Confirm ×2'}</Key>} />
-        <Row label={zh ? '直接从节点拉线' : 'Wire node directly'} keys={<Key>{zh ? '输出退出时镜头' : 'Exit-view output'}</Key>} />
+        <Row label={zh ? '直接从节点拉线' : 'Wire node directly'} keys={<Key>{zh ? '输出上次保存的封面' : 'Last saved cover'}</Key>} />
       </Section>
     </div>
   );
