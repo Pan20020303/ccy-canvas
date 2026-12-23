@@ -28,7 +28,7 @@ func TestOwnedCloudRoutingKeepsPrivateAccessBoundToExactHTTPSOrigin(t *testing.T
 		if blockedForOwnedHost(ip, host, "443", host) {
 			t.Fatalf("owned cloud VPC route blocked: %s", address)
 		}
-		for _, other := range []string{"unowned.cos.ap-beijing.myqcloud.com", host+".evil.example", "evil.example"} {
+		for _, other := range []string{"unowned.cos.ap-beijing.myqcloud.com", host + ".evil.example", "evil.example"} {
 			if !blockedForOwnedHost(ip, other, "443", host) {
 				t.Fatal("owned cloud exception leaked to another host")
 			}
