@@ -19,6 +19,13 @@ export function sameGeneratedMedia(left: string, right: string): boolean {
   return Boolean(key && key === generatedAssetKey(right));
 }
 
+/** A loaded staging preview already contains the exact promoted bytes. Keep
+ * its decoded image/video alive; switch to the durable URL on load failure or
+ * when another generation arrives. This never changes the saved result URL. */
+export function loadedMediaSource(previous: string, incoming: string, loaded: boolean): string {
+  return loaded && sameGeneratedMedia(previous, incoming) ? previous : incoming;
+}
+
 export function uniqueMediaVersions(activeUrl: string, versions: NodeVersion[]): NodeVersion[] {
   const seen = activeUrl ? [activeUrl] : [];
   return versions.filter((version) => {

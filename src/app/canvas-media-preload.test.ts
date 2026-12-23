@@ -26,11 +26,14 @@ describe('viewport media prefetch selection', () => {
     ], viewport);
     expect(targets).toHaveLength(1);
     expect(targets[0].owners).toHaveLength(2);
-    expect(targets[0].measureOriginal).toBe(true);
-    expect(targets[0].requestUrl).not.toContain('&w=');
+    expect(targets[0].measureOriginal).toBe(false);
+    expect(targets[0].requestUrl).toContain('&w=720');
   });
 
-  it('uses the preview hint only when original dimensions are already known', () => {
+  it('warms only the tile thumbnail even when original dimensions are missing', () => {
+    const [missing] = collectImagePreloadTargets([node('missing', { url: '/uploads/large.png' })], viewport);
+    expect(missing.requestUrl).toBe('/uploads/large.png?w=768');
+    expect(missing.measureOriginal).toBe(false);
     const [target] = collectImagePreloadTargets([node('known', { url: 'https://example.com/photo.png', mediaWidth: 3840, mediaHeight: 2160 })], viewport);
     expect(target.requestUrl).toContain('&w=720');
     expect(target.measureOriginal).toBe(false);

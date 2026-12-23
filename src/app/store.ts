@@ -2834,8 +2834,9 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       set({ backendProjects: projects });
       // Load canvas for the restored/first project.
       try {
-        const canvas = await getCanvas(first.id);
-        const recovery = await readCanvasRecovery(storageUserId, first.id);
+        const [canvas, recovery] = await Promise.all([
+          getCanvas(first.id), readCanvasRecovery(storageUserId, first.id),
+        ]);
         if (recovery) protectedRecoveryIds.add(recovery.id);
         set((state) => {
           const rawNodes = Array.isArray(canvas.nodes) ? (canvas.nodes as Node[]) : state.nodes;
@@ -2925,9 +2926,10 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       } while (get().hasUnsavedCanvasChanges());
       set({ canvasHydrated: false });
       const beforeLoad = get().projectStateById[id];
-      const canvas = await getCanvas(id);
+      const [canvas, recovery] = await Promise.all([
+        getCanvas(id), readCanvasRecovery(storageUserId, id),
+      ]);
       savedCanvasVersions.set(`${storageUserId}:${id}`, canvas.version);
-      const recovery = await readCanvasRecovery(storageUserId, id);
       if (recovery) protectedRecoveryIds.add(recovery.id);
       const rawNodes = Array.isArray(canvas.nodes) ? (canvas.nodes as Node[]) : [];
       const updatedDuringLoad = get().projectStateById[id];

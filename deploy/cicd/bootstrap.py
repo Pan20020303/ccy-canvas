@@ -98,6 +98,10 @@ def main():
     if original.count('root /opt/ccy-canvas/dist;') != 1 or original.count('location /assets/ {') != 1:
         raise RuntimeError('Unexpected existing Nginx layout')
     updated = original.replace('root /opt/ccy-canvas/dist;', 'root /opt/ccy-canvas-runtime/web/dist;')
+    snippet = Path('/etc/nginx/snippets/ccy-performance.conf')
+    shutil.copy2(Path(__file__).with_name('nginx-performance.conf'), snippet)
+    updated = updated.replace('root /opt/ccy-canvas-runtime/web/dist;',
+                              'root /opt/ccy-canvas-runtime/web/dist;\n    include /etc/nginx/snippets/ccy-performance.conf;')
     updated = updated.replace('location /assets/ {', 'location /assets/ {\n        root /opt/ccy-canvas-runtime;')
     dropins = []
     for service in ('ccy-canvas.service', 'ccy-canvas-secondary.service'):

@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { hasTaskPreview, sameGeneratedMedia, taskMediaPatch, uniqueMediaVersions } from './media-result-state';
+import { hasTaskPreview, loadedMediaSource, sameGeneratedMedia, taskMediaPatch, uniqueMediaVersions } from './media-result-state';
 
 const file = '2026-09/11111111-2222-4333-8444-555555555555.png';
 const preview = `/uploads/staging/generated/${file}`;
 const final = `https://bucket.oss-cn-beijing.aliyuncs.com/ccy-canvas/generated/${file}`;
 
 describe('generated media identity', () => {
+  it('keeps a decoded preview across promotion but recovers failed loads and new results', () => {
+    expect(loadedMediaSource(preview, final, true)).toBe(preview);
+    expect(loadedMediaSource(preview, final, false)).toBe(final);
+    expect(loadedMediaSource(preview, final.replace('555555555555', '666666666666'), true)).not.toBe(preview);
+    expect(loadedMediaSource('https://a.example/result.png', 'https://b.example/result.png', true)).toBe('https://b.example/result.png');
+  });
   it('recognizes staging and promoted objects, including subpath deployments', () => {
     expect(sameGeneratedMedia(preview, final)).toBe(true);
     expect(sameGeneratedMedia(`https://canvas.example/ccy${preview}`, final)).toBe(true);

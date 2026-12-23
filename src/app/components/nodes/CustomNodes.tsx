@@ -5482,7 +5482,7 @@ function persistVideoPoster(src: string, dataUrl: string): Promise<string> {
 // HTTP cache (proxy sends Cache-Control: max-age) makes re-entry instant too.
 // The element is exposed via `videoRef` so frame-capture / hover-controls work.
 function SmartVideo({
-  src,
+  src: incomingSrc,
   poster,
   hovered: controlledHovered,
   videoRef: externalVideoRef,
@@ -5501,6 +5501,10 @@ function SmartVideo({
   const containerRef = useRef<HTMLDivElement>(null);
   const internalVideoRef = useRef<HTMLVideoElement | null>(null);
   const videoRef = externalVideoRef ?? internalVideoRef;
+  const [videoReady, setVideoReady] = useState(false);
+  const shownSource = useRef(incomingSrc);
+  const src = loadedMediaSource(shownSource.current, incomingSrc, videoReady);
+  shownSource.current = src;
   const [inView, setInView] = useState(false);
   const [internalHovered, setInternalHovered] = useState(false);
   const selfManageHover = controlledHovered === undefined;
@@ -5525,7 +5529,6 @@ function SmartVideo({
   // poster, so re-entering the viewport shows a cover instantly instead of a
   // blank box while the <video> re-buffers.
   const [capturedPoster, setCapturedPoster] = useState<string>(() => videoPosterCache.get(src) ?? '');
-  const [videoReady, setVideoReady] = useState(false);
   useEffect(() => { setCapturedPoster(videoPosterCache.get(src) ?? ''); }, [src]);
   useEffect(() => {
     setVideoReady(false);
@@ -6370,7 +6373,7 @@ const RenamableTextNode = ({ id, data: rawData, selected }: any) => {
  * - Clicking the fallback re-tries with a cache-busting query
  */
 function ResilientImage({
-  src,
+  src: incomingSrc,
   alt = "",
   className,
   onLoad,
@@ -6390,6 +6393,9 @@ function ResilientImage({
   const [failed, setFailed] = useState(false);
   const [useProxy, setUseProxy] = useState(Boolean(thumbWidth));
   const [loaded, setLoaded] = useState(false);
+  const shownSource = useRef(incomingSrc);
+  const src = loadedMediaSource(shownSource.current, incomingSrc, loaded);
+  shownSource.current = src;
   const [bust, setBust] = useState(0);
   const triedDirect = useRef(false);
   // 自动退避重试次数(across direct+proxy 之后的软重试)。刚生成成功的图常因
@@ -8288,7 +8294,7 @@ import { StickyNoteNode } from './StickyNoteNode';
 import { DirectorStageNode } from './DirectorStageNode';
 import { NodeVersionsBadge, NodeVersionsModal } from './NodeVersions';
 import type { NodeVersion } from '../../store';
-import { hasTaskPreview } from '../../media-result-state';
+import { hasTaskPreview, loadedMediaSource } from '../../media-result-state';
 import { CompositionPreviewNode } from './CompositionPreviewNode';
 import { LayerEditorNode } from './LayerEditorNode';
 import { VideoEditorNode } from './VideoEditorNode';
