@@ -37,6 +37,25 @@ class ReleaseTests(unittest.TestCase):
             release.download_artifact('https://example.blob.core.windows.net/artifact?sig=test', target)
             self.assertEqual(target.read(), content)
 
+    def test_parallel_range_retries_a_transient_read_failure(self):
+        content = b'verified archive bytes'
+        requests = []
+        class Response(io.BytesIO):
+            status = 206
+            def __init__(self, end):
+                super().__init__(content[:end+1])
+                self.headers = {'Content-Range': f'bytes 0-{end}/{len(content)}'}
+        def request(req, **kwargs):
+            end = int(req.get_header('Range').split('-')[1])
+            requests.append(end)
+            if len(requests) == 2:
+                raise OSError('temporary transport failure')
+            return Response(end)
+        with patch.object(release.urllib.request, 'build_opener', return_value=Mock(open=request)), patch.object(release.time, 'sleep'), tempfile.TemporaryFile() as target:
+            release.download_artifact('https://example.blob.core.windows.net/artifact?sig=test', target)
+            self.assertEqual(target.read(), content)
+            self.assertEqual(len(requests), 3)
+
     def test_pull_rejects_unexpected_zip_entries(self):
         def download(url, target):
             with zipfile.ZipFile(target, 'w') as bundle:

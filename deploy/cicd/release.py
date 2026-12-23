@@ -308,7 +308,7 @@ def download_artifact(url, destination):
         raise RuntimeError('Artifact download exceeds its size limit')
     os.ftruncate(destination.fileno(), size)
     chunk_size = 1024 * 1024
-    def download(start):
+    def download_part(start):
         end = min(start + chunk_size, size) - 1
         with open_range(start, end) as response:
             if response.status != 206 or response.headers.get('Content-Range') != f'bytes {start}-{end}/{size}':
@@ -322,6 +322,15 @@ def download_artifact(url, destination):
             raise RuntimeError('Incomplete artifact range')
         os.pwrite(destination.fileno(), data, start)
         return len(data)
+    def download(start):
+        for attempt in range(3):
+            try:
+                return download_part(start)
+            except OSError as error:
+                code = getattr(error, 'code', 500)
+                if attempt == 2 or time.monotonic() > deadline or code < 500 and code not in (408, 429):
+                    raise
+                time.sleep(attempt + 1)
     received = 0
     with ThreadPoolExecutor(max_workers=8) as workers:
         for completed in as_completed([workers.submit(download, offset) for offset in range(0, size, chunk_size)]):
