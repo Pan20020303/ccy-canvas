@@ -103,6 +103,14 @@ def main():
     updated = updated.replace('root /opt/ccy-canvas-runtime/web/dist;',
                               'root /opt/ccy-canvas-runtime/web/dist;\n    include /etc/nginx/snippets/ccy-performance.conf;')
     updated = updated.replace('location /assets/ {', 'location /assets/ {\n        root /opt/ccy-canvas-runtime;')
+    # Lookup redirects and original fallbacks use no-store; only versioned
+    # thumbnails are immutable. Let the media handler select the cache policy.
+    upload_start = updated.index('    location /uploads/ {')
+    upload_end = updated.index('    }', upload_start)
+    upload_block = updated[upload_start:upload_end]
+    upload_block = ''.join(line for line in upload_block.splitlines(keepends=True)
+                           if not line.strip().startswith(('expires ', 'add_header Cache-Control ', 'proxy_hide_header Cache-Control')))
+    updated = updated[:upload_start] + upload_block + updated[upload_end:]
     dropins = []
     for service in ('ccy-canvas.service', 'ccy-canvas-secondary.service'):
         dropin = Path('/etc/systemd/system') / (service + '.d/cicd.conf')
