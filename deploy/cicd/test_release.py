@@ -91,7 +91,7 @@ class ReleaseTests(unittest.TestCase):
             member = tarfile.TarInfo(name)
             if kind is not None:
                 member.type = kind
-                member.linkname = '/etc/passwd'
+                member.linkname = 'fixture'
             else:
                 member.size = 4
             archive.addfile(member, io.BytesIO(b'data') if kind is None else None)
@@ -104,12 +104,20 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(list(Path(temporary).iterdir()), [])
 
     def test_archive_rejects_traversal_and_links(self):
-        for name, kind in [('../escape', None), ('/etc/passwd', None), ('link', tarfile.SYMTYPE)]:
-            data = self.bundle(name, kind)
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
-                with self.assertRaisesRegex(RuntimeError, 'Unsafe'):
-                    release.unpack(io.BytesIO(data), Path(temporary), hashlib.sha256(data).hexdigest())
-                self.assertEqual(list(Path(temporary).iterdir()), [])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            destination = root / 'extract'
+            destination.mkdir()
+            # Even a regression must only create files inside this fixture.
+            absolute = (root / 'outside').as_posix()
+            rooted = absolute.removeprefix(root.drive)
+            for name, kind in [('../escape', None), (absolute, None), (rooted, None), ('link', tarfile.SYMTYPE)]:
+                data = self.bundle(name, kind)
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(RuntimeError, 'Unsafe'):
+                        release.unpack(io.BytesIO(data), destination, hashlib.sha256(data).hexdigest())
+                    self.assertEqual(list(destination.iterdir()), [])
+                    self.assertEqual(list(root.iterdir()), [destination])
 
     def test_archive_cannot_supply_its_own_acceptance_record(self):
         data = self.bundle('./.accepted.json')
@@ -138,12 +146,15 @@ class ReleaseTests(unittest.TestCase):
 
     def test_failed_candidate_runs_complete_rollback(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            old, new = root / 'releases/old', root / 'releases/new'
-            old.mkdir(parents=True)
-            new.mkdir(parents=True)
-            (root / 'current').symlink_to(old)
-            with patch.object(release, 'roll', side_effect=[RuntimeError('bad health'), None]) as roll:
+            root = Path(temporary).resolve()
+            old, new = [root / 'releases' / (letter * 40) for letter in 'ab']
+            for path in (old, new):
+                self.make_release(path, path.name)
+            release.symlink(root / 'current', old)
+            metadata = release.release_metadata(old)
+            release.atomic_json(old / '.accepted.json', metadata)
+            with patch.object(release, 'applied_migrations', return_value=metadata['migrations']), \
+                    patch.object(release, 'roll', side_effect=[RuntimeError('bad health'), None]) as roll:
                 with self.assertRaisesRegex(RuntimeError, 'bad health'):
                     release.activate({'root': str(root)}, new)
                 self.assertEqual(roll.call_args_list[0].args[1], new)
@@ -160,6 +171,7 @@ class ReleaseTests(unittest.TestCase):
                     (path / 'release.json').write_text(json.dumps({'commit': path.name}))
                 for pointer in ['current', 'web']:
                     release.symlink(root / pointer, old)
+                stack.enter_context(patch.object(release, 'rollback_candidates', return_value=[old]))
                 running = {9090: 'old', 9091: 'old'}
                 active = {9090, 9091}
                 routes = []
@@ -225,6 +237,7 @@ class ReleaseTests(unittest.TestCase):
                 revision = 'b' * 40
                 (root / 'releases').mkdir()
                 config = {'root': str(root)}
+                stack.enter_context(patch.object(release, 'rollback_candidates', return_value=[]))
                 stack.enter_context(patch.object(release, 'unpack', side_effect=lambda stream, path, digest: self.make_release(path, revision)))
                 for name in ('backup', 'migrations', 'activate'):
                     stack.enter_context(patch.object(release, name, side_effect=RuntimeError(failure) if name == failure else None))
@@ -235,6 +248,112 @@ class ReleaseTests(unittest.TestCase):
                         release.deploy(config, revision, 'f' * 64, None, require_confirmation=True)
                 with self.assertRaisesRegex(RuntimeError, 'successfully verified'):
                     release.rollback(config, revision)
+
+    def test_lost_confirmation_then_failed_roll_recovers_last_compatible_release(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            config = {'root': str(root)}
+            a, b, c, invalid = [root / 'releases' / (letter * 40) for letter in 'abcd']
+            for path in (a, b, c, invalid):
+                self.make_release(path, path.name)
+            release.atomic_json(a / '.accepted.json', release.release_metadata(a))
+            (invalid / 'migrations/002_unavailable.sql').write_text('SELECT 2;')
+            release.atomic_json(invalid / '.accepted.json', release.release_metadata(invalid))
+            for pointer in ('current', 'web'):
+                release.symlink(root / pointer, a)
+            stack.enter_context(patch.object(release, 'applied_migrations',
+                                             return_value=release.release_metadata(a)['migrations']))
+            running = {9090: a.name, 9091: a.name}
+            active = set(running)
+
+            def route(config, primary=True, secondary=True):
+                active.clear()
+                if primary:
+                    active.add(9090)
+                if secondary:
+                    active.add(9091)
+                self.assertTrue(active and active <= running.keys())
+
+            def restart(config, service):
+                port = next(p for p, name in release.SERVICES.items() if name == service)
+                self.assertNotIn(port, active)
+                running.pop(port, None)
+                self.assertTrue(active & running.keys())
+                target = (root / 'current').resolve()
+                if target == c and port == 9090:
+                    raise RuntimeError('failed second restart')
+                running[port] = target.name
+
+            def probe(port, revision, attempts=40):
+                if port not in running:
+                    raise RuntimeError('offline')
+                if revision is not None:
+                    self.assertEqual(running[port], revision)
+                return running[port]
+
+            stack.enter_context(patch.object(release, 'route', route))
+            stack.enter_context(patch.object(release, 'restart', restart))
+            stack.enter_context(patch.object(release, 'probe_instance', probe))
+            stack.enter_context(patch.object(release, 'public_probe'))
+            release.activate(config, b)  # Connection lost before confirm.
+            self.assertFalse(release.accepted(b))
+            self.assertEqual((root / 'previous').resolve(), a)
+            with self.assertRaisesRegex(RuntimeError, 'failed second restart'):
+                release.activate(config, c)
+            self.assertEqual(running, {9090: a.name, 9091: a.name})
+            self.assertEqual(active, set(running))
+            for pointer in ('current', 'web'):
+                self.assertEqual((root / pointer).resolve(), a)
+            self.assertEqual(release.read(root / 'state.json'),
+                             {'current': a.name, 'previous': None, 'commit': a.name, 'format': 2})
+            self.assertFalse((root / 'previous').exists())
+            self.assertFalse(release.accepted(b))
+            self.assertFalse(release.accepted(c))
+
+    def test_no_compatible_confirmed_release_stops_before_migrations_and_switch(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            config = {'root': str(root)}
+            current, candidate = [root / 'releases' / (letter * 40) for letter in 'ab']
+            self.make_release(current, current.name)
+            release.atomic_json(current / '.accepted.json', release.release_metadata(current))
+            for pointer in ('current', 'web'):
+                release.symlink(root / pointer, current)
+            stack.enter_context(patch.object(release, 'unpack', side_effect=lambda stream, path, digest:
+                                             self.make_release(path, candidate.name)))
+            stack.enter_context(patch.object(release, 'applied_migrations', return_value={}))
+            for name in ('backup', 'migrations', 'roll'):
+                stack.enter_context(patch.object(release, name, side_effect=AssertionError(name)))
+            with self.assertRaisesRegex(RuntimeError, 'No verified compatible'):
+                release.deploy(config, candidate.name, 'f' * 64, None, require_confirmation=True)
+            with self.assertRaisesRegex(RuntimeError, 'No verified compatible'):
+                release.activate(config, candidate)
+            self.assertEqual((root / 'current').resolve(), current)
+            self.assertFalse(candidate.exists())
+
+    def test_reverification_and_manual_rollback_do_not_promote_an_unconfirmed_build(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            config = {'root': str(root)}
+            a, b = [root / 'releases' / (letter * 40) for letter in 'ab']
+            for path in (a, b):
+                self.make_release(path, path.name)
+            for pointer in ('current', 'web'):
+                release.symlink(root / pointer, b)
+            stack.enter_context(patch.object(release, 'applied_migrations',
+                                             return_value=release.release_metadata(a)['migrations']))
+            stack.enter_context(patch.object(release, 'probe_instance'))
+            stack.enter_context(patch.object(release, 'public_probe'))
+            release.activate(config, b)
+            self.assertFalse(release.accepted(b))
+            release.atomic_json(a / '.accepted.json', release.release_metadata(a))
+            release.symlink(root / 'previous', a)
+            with patch.object(release, 'roll', side_effect=[RuntimeError('restart interrupted'), None]) as roll:
+                with self.assertRaisesRegex(RuntimeError, 'restart interrupted'):
+                    release.rollback(config, 'previous')
+                self.assertEqual([c.args[1] for c in roll.call_args_list], [a, a])
+            self.assertFalse(release.accepted(b))
+            self.assertIsNone(release.read(root / 'state.json')['previous'])
 
     def test_only_legacy_state_pair_imports_and_rollback_checks_migration_subset(self):
         with tempfile.TemporaryDirectory() as temporary:

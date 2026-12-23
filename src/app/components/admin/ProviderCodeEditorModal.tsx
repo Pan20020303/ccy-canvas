@@ -1,10 +1,31 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import Editor, { loader, type BeforeMount, type OnMount } from "@monaco-editor/react";
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
+import * as editorApi from "monaco-editor/esm/vs/editor/editor.api.js";
+import * as typescript from "monaco-editor/esm/vs/language/typescript/monaco.contribution.js";
+import "monaco-editor/esm/vs/basic-languages/typescript/typescript.contribution.js";
+import 'monaco-editor/esm/vs/editor/contrib/bracketMatching/browser/bracketMatching.js';
+import 'monaco-editor/esm/vs/editor/contrib/clipboard/browser/clipboard.js';
+import 'monaco-editor/esm/vs/editor/contrib/codeAction/browser/codeActionContributions.js';
+import 'monaco-editor/esm/vs/editor/contrib/comment/browser/comment.js';
+import 'monaco-editor/esm/vs/editor/contrib/contextmenu/browser/contextmenu.js';
+import 'monaco-editor/esm/vs/editor/contrib/cursorUndo/browser/cursorUndo.js';
+import 'monaco-editor/esm/vs/editor/contrib/find/browser/findController.js';
+import 'monaco-editor/esm/vs/editor/contrib/folding/browser/folding.js';
+import 'monaco-editor/esm/vs/editor/contrib/format/browser/formatActions.js';
+import 'monaco-editor/esm/vs/editor/contrib/gotoSymbol/browser/goToCommands.js';
+import 'monaco-editor/esm/vs/editor/contrib/gotoSymbol/browser/link/goToDefinitionAtPosition.js';
+import 'monaco-editor/esm/vs/editor/contrib/hover/browser/hoverContribution.js';
+import 'monaco-editor/esm/vs/editor/contrib/indentation/browser/indentation.js';
+import 'monaco-editor/esm/vs/editor/contrib/linesOperations/browser/linesOperations.js';
+import 'monaco-editor/esm/vs/editor/contrib/multicursor/browser/multicursor.js';
+import 'monaco-editor/esm/vs/editor/contrib/parameterHints/browser/parameterHints.js';
+import 'monaco-editor/esm/vs/editor/contrib/snippet/browser/snippetController2.js';
+import 'monaco-editor/esm/vs/editor/contrib/suggest/browser/suggestController.js';
+import 'monaco-editor/esm/vs/editor/contrib/suggest/browser/suggestInlineCompletions.js';
+import 'monaco-editor/esm/vs/editor/contrib/wordOperations/browser/wordOperations.js';
+import 'monaco-editor/esm/vs/editor/contrib/wordPartOperations/browser/wordPartOperations.js';
 import editorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
-import cssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
-import htmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
-import jsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
 import tsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
 import { Loader2, Undo2, Upload, X } from "lucide-react";
 
@@ -16,15 +37,15 @@ type MonacoWorkerGlobal = typeof globalThis & {
 
 (globalThis as MonacoWorkerGlobal).MonacoEnvironment = {
   getWorker(_workerId, label) {
-    if (label === "json") return new jsonWorker();
-    if (label === "css" || label === "scss" || label === "less") return new cssWorker();
-    if (label === "html" || label === "handlebars" || label === "razor") return new htmlWorker();
     if (label === "typescript" || label === "javascript") return new tsWorker();
     return new editorWorker();
   },
 };
 
-loader.config({ monaco });
+// The adapter editor always uses TypeScript. Load just its language support
+// and explicitly register the defaults normally installed by editor.main.
+Object.assign(editorApi.languages, { typescript });
+loader.config({ monaco: editorApi as typeof Monaco });
 
 export type ProviderCodeEditorModalProps = {
   open: boolean;
@@ -37,7 +58,7 @@ export type ProviderCodeEditorModalProps = {
   onConfirm: (code: string) => void;
 };
 
-const CREATOR_SUITE_MONACO_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
+const CREATOR_SUITE_MONACO_OPTIONS: Monaco.editor.IStandaloneEditorConstructionOptions = {
   fontSize: 14,
   automaticLayout: true,
   tabSize: 2,

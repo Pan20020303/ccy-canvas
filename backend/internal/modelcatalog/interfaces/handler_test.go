@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -37,39 +36,38 @@ func TestToHTTPErrorMapsForbiddenToForbidden(t *testing.T) {
 }
 
 type recordingFailureFinalizer struct {
-	calls    int
-	req      application.GenerateRequest
-	err      error
-	duration time.Duration
+	calls int
+	req   application.GenerateRequest
+	err   error
 }
 
-func (f *recordingFailureFinalizer) FinalizeFailure(req application.GenerateRequest, err error, duration time.Duration) {
+func (f *recordingFailureFinalizer) PublishEnqueueFailure(req application.GenerateRequest, err error) {
 	f.calls++
 	f.req = req
 	f.err = err
-	f.duration = duration
 }
 
 func TestFinalizeQueuedEnqueueFailureAttachesPersistedLogID(t *testing.T) {
 	finalizer := &recordingFailureFinalizer{}
 	cause := errors.New("redis unavailable")
-	req := application.GenerateRequest{
-		UserID:     "user-1",
-		CreditCost: 7,
+	b := newBillingFixture(t)
+	id, created, err := b.submit(b.input(""))
+	if err != nil || !created {
+		t.Fatal(err)
 	}
-
-	finalizeQueuedEnqueueFailure(finalizer, req, "log-123", cause)
+	req := application.GenerateRequest{UserID: b.user.String(), CreditCost: 7}
+	if changed, err := finalizeQueuedEnqueueFailure(b.q, finalizer, req, id, cause); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
 
 	if finalizer.calls != 1 {
-		t.Fatalf("FinalizeFailure calls = %d, want 1", finalizer.calls)
+		t.Fatalf("PublishEnqueueFailure calls = %d, want 1", finalizer.calls)
 	}
-	if finalizer.req.GenerationLogID != "log-123" {
-		t.Fatalf("GenerationLogID = %q, want log-123", finalizer.req.GenerationLogID)
+	if finalizer.req.GenerationLogID != id.String() {
+		t.Fatalf("GenerationLogID = %q, want %s", finalizer.req.GenerationLogID, id.String())
 	}
 	if !errors.Is(finalizer.err, cause) {
 		t.Fatalf("cause = %v, want %v", finalizer.err, cause)
 	}
-	if finalizer.duration != 0 {
-		t.Fatalf("duration = %s, want 0", finalizer.duration)
-	}
+	b.assert(t, false, 0, 1, 1, 1)
 }

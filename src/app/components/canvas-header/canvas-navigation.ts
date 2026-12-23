@@ -27,11 +27,11 @@ export async function prepareCanvasNavigation(options?: { logout?: boolean }) {
   // View-only collaborators must never issue a save request.
   const project = state.backendProjects.find(p => p.id === state.activeBackendProjectId);
   if (project?.my_role === 'visitor') return;
-  await state.saveCanvasToBackend({ force: true });
+  const saved = await state.saveCanvasToBackend();
   const latest = useStore.getState();
   const latestActivity = useAgentCanvasActivityStore.getState();
   if (latestActivity.runId && !latestActivity.finished) throw new Error('Agent 正在执行，请先停止任务或等待完成后再切换画布。');
-  if (latest.canvasSaveStatus === 'error') throw new Error('当前画布保存失败，已取消切换。请先重试保存。');
+  if (saved === false || latest.canvasSaveStatus === 'error') throw new Error('当前画布保存失败，已取消切换。请先重试保存。');
   if ((latest.nodes !== state.nodes || latest.edges !== state.edges || latest.groups !== state.groups) && !onlyGenerationChanged(state, latest)) {
     throw new Error('保存时画布又有修改，请再次点击切换以保存最新内容。');
   }

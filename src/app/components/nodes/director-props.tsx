@@ -1,4 +1,4 @@
-import { forwardRef, useRef } from 'react';
+import { forwardRef, useImperativeHandle, useRef } from 'react';
 import type { ThreeEvent } from '@react-three/fiber';
 import * as THREE from 'three';
 
@@ -20,11 +20,17 @@ export type PropTransform = {
   scaleXYZ?: [number, number, number];
 };
 
-export const PROP_DEFS: { id: string; zh: string; en: string }[] = [
+// Preserve local +X for existing vehicle transforms. Other directional props
+// and actors face +Z. AI facing is converted at import, never on scene load.
+export const PROP_DEFS: { id: string; zh: string; en: string; forwardYaw?: number }[] = [
   { id: 'chair', zh: '椅子', en: 'Chair' },
   { id: 'table-square', zh: '方桌', en: 'Square table' },
   { id: 'table-round', zh: '圆桌', en: 'Round table' },
   { id: 'sofa', zh: '沙发', en: 'Sofa' },
+  { id: 'bed', zh: '双人床', en: 'Double bed' },
+  { id: 'floor-lamp', zh: '落地灯', en: 'Floor lamp' },
+  { id: 'door-frame', zh: '门框', en: 'Open doorway' },
+  { id: 'window-wall', zh: '窗墙', en: 'Window wall' },
   { id: 'wall-2m', zh: '墙段 2m', en: 'Wall 2m' },
   { id: 'wall-3m', zh: '墙段 3m', en: 'Wall 3m' },
   { id: 'column', zh: '柱子', en: 'Column' },
@@ -33,8 +39,8 @@ export const PROP_DEFS: { id: string; zh: string; en: string }[] = [
   { id: 'tree-big', zh: '大树', en: 'Big tree' },
   { id: 'rock', zh: '石头', en: 'Rock' },
   { id: 'bush', zh: '灌木', en: 'Bush' },
-  { id: 'car', zh: '轿车', en: 'Car' },
-  { id: 'bicycle', zh: '自行车', en: 'Bicycle' },
+  { id: 'car', zh: '轿车', en: 'Car', forwardYaw: Math.PI / 2 },
+  { id: 'bicycle', zh: '自行车', en: 'Bicycle', forwardYaw: Math.PI / 2 },
   { id: 'streetlamp', zh: '路灯', en: 'Street lamp' },
   { id: 'bench', zh: '长椅', en: 'Bench' },
   { id: 'trashbin', zh: '垃圾桶', en: 'Trash bin' },
@@ -42,7 +48,7 @@ export const PROP_DEFS: { id: string; zh: string; en: string }[] = [
 ];
 
 export function propDefOf(assetId: string) {
-  return PROP_DEFS.find((d) => d.id === assetId) ?? PROP_DEFS[0];
+  return PROP_DEFS.find((d) => d.id === assetId) ?? PROP_DEFS.find((d) => d.id === 'rock')!;
 }
 
 // 低饱和舞台配色。
@@ -63,6 +69,26 @@ function Mat({ color, roughness = 0.6 }: { color: string; roughness?: number }) 
   return <meshStandardMaterial color={color} roughness={roughness} metalness={0.05} />;
 }
 
+type Vec3 = [number, number, number];
+
+function Block({ at, size, color, name }: { at: Vec3; size: Vec3; color: string; name?: string }) {
+  return <mesh position={at} castShadow receiveShadow name={name}>
+    <boxGeometry args={size} />
+    <Mat color={color} />
+  </mesh>;
+}
+
+function Rod({ from, to, radius = 0.018, color = C.metal }: { from: Vec3; to: Vec3; radius?: number; color?: string }) {
+  const a = new THREE.Vector3(...from), b = new THREE.Vector3(...to);
+  const direction = b.clone().sub(a);
+  const length = direction.length();
+  const rotation = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
+  return <mesh position={a.lerp(b, 0.5)} quaternion={rotation} castShadow>
+    <cylinderGeometry args={[radius, radius, length, 8]} />
+    <Mat color={color} />
+  </mesh>;
+}
+
 /* ─── 家具 ──────────────────────────────────────────────────────────── */
 
 function Chair() {
@@ -79,8 +105,9 @@ function Chair() {
         <boxGeometry args={[0.46, 0.05, 0.46]} />
         <Mat color={C.wood} />
       </mesh>
-      <mesh position={[0, 0.82, -0.21]} castShadow>
-        <boxGeometry args={[0.46, 0.65, 0.045]} />
+      {[-0.19, 0.19].map((x) => <Rod key={x} from={[x, 0.47, -0.19]} to={[x, 0.94, -0.265]} color={C.deep} />)}
+      <mesh position={[0, 0.836, -0.25]} rotation={[-0.16, 0, 0]} castShadow>
+        <boxGeometry args={[0.46, 0.215, 0.045]} />
         <Mat color={C.wood} />
       </mesh>
     </group>
@@ -127,27 +154,77 @@ function TableRound() {
 function Sofa() {
   return (
     <group>
-      <mesh position={[0, 0.22, 0]} castShadow>
-        <boxGeometry args={[1.8, 0.42, 0.85]} />
-        <Mat color={C.body} />
-      </mesh>
-      <mesh position={[0, 0.62, -0.34]} castShadow>
-        <boxGeometry args={[1.8, 0.55, 0.18]} />
-        <Mat color={C.body} />
-      </mesh>
-      <mesh position={[-0.85, 0.5, 0]} castShadow>
-        <boxGeometry args={[0.14, 0.35, 0.85]} />
-        <Mat color={C.deep} />
-      </mesh>
-      <mesh position={[0.85, 0.5, 0]} castShadow>
-        <boxGeometry args={[0.14, 0.35, 0.85]} />
-        <Mat color={C.deep} />
-      </mesh>
+      <Block at={[0, 0.06, 0]} size={[1.65, 0.12, 0.71]} color={C.glass} />
+      <Block at={[0, 0.21, 0]} size={[1.84, 0.18, 0.85]} color={C.deep} />
+      {[-1, 1].map((side) => <group key={side}>
+        <Block at={[side * 0.835, 0.475, 0]} size={[0.17, 0.35, 0.85]} color={C.body} />
+        <Block at={[side * 0.375, 0.375, 0.09]} size={[0.737, 0.15, 0.67]} color={C.light} />
+        <mesh position={[side * 0.375, 0.59, -0.327]} rotation={[-0.12, 0, 0]} castShadow>
+          <boxGeometry args={[0.74, 0.59, 0.2]} />
+          <Mat color={C.body} />
+        </mesh>
+      </group>)}
     </group>
   );
 }
 
+function Bed() {
+  return <group>
+    <Block at={[0, 0.15, 0]} size={[1.53, 0.3, 1.94]} color={C.wood} />
+    <Block at={[0, 0.398, 0]} size={[1.6, 0.2, 2]} color="#d6d3cd" />
+    <Block at={[0, 0.49, -1.05]} size={[1.68, 0.98, 0.1]} color={C.wood} />
+    <Block at={[0, 0.515, 0.29]} size={[1.62, 0.09, 1.43]} color="#7a9099" />
+    <Block at={[0, 0.568, -0.34]} size={[1.625, 0.03, 0.17]} color="#a2b3b6" />
+    {[-0.39, 0.39].map((x) => <mesh key={x} position={[x, 0.555, -0.715]} scale={[0.36, 0.11, 0.225]} castShadow>
+      <sphereGeometry args={[1, 16, 10]} />
+      <Mat color="#eae6df" roughness={0.9} />
+    </mesh>)}
+  </group>;
+}
+
+function FloorLamp() {
+  return <group>
+    <mesh position={[0, 0.025, 0]} castShadow>
+      <cylinderGeometry args={[0.16, 0.19, 0.05, 24]} />
+      <Mat color={C.deep} />
+    </mesh>
+    <Rod from={[0, 0.05, 0]} to={[0, 1.51, 0]} radius={0.021} />
+    <mesh position={[0, 1.52, 0]}>
+      <sphereGeometry args={[0.07, 12, 8]} />
+      <meshStandardMaterial color={C.lamp} emissive="#ffdb94" emissiveIntensity={0.7} />
+    </mesh>
+    <mesh position={[0, 1.54, 0]} castShadow>
+      <cylinderGeometry args={[0.165, 0.275, 0.34, 24, 1, true]} />
+      <meshStandardMaterial color="#ead6b2" side={THREE.DoubleSide} emissive="#d7944a" emissiveIntensity={0.22} />
+    </mesh>
+  </group>;
+}
+
 /* ─── 建筑 ──────────────────────────────────────────────────────────── */
+
+function DoorFrame() {
+  return <group>
+    {[-0.5, 0.5].map((x) => <Block key={x} at={[x, 1.05, 0]} size={[0.1, 2.1, 0.16]} color={C.wood} />)}
+    <Block at={[0, 2.15, 0]} size={[1.1, 0.1, 0.16]} color={C.wood} />
+    <Block at={[0, 2.4, 0]} size={[1.1, 0.4, 0.12]} color={C.body} />
+  </group>;
+}
+
+function WindowWall() {
+  // Model an actual opening for reverse angles and framing through the glass.
+  return <group>
+    <Block at={[0, 0.43, 0]} size={[2.4, 0.86, 0.12]} color={C.body} />
+    <Block at={[0, 2.43, 0]} size={[2.4, 0.34, 0.12]} color={C.body} />
+    {[-1, 1].map((side) => <group key={side}>
+      <Block at={[side * 1.05, 1.56, 0]} size={[0.3, 1.4, 0.12]} color={C.body} />
+      <Block at={[side * 0.865, 1.56, 0]} size={[0.07, 1.4, 0.14]} color={C.deep} />
+    </group>)}
+    <Block at={[0, 0.89, 0.02]} size={[1.95, 0.06, 0.23]} color={C.wood} />
+    <Block at={[0, 2.23, 0]} size={[1.66, 0.06, 0.14]} color={C.deep} />
+    <Block at={[0, 1.56, 0]} size={[0.045, 1.28, 0.07]} color={C.deep} />
+    <Block at={[0, 1.88, 0]} size={[1.66, 0.045, 0.07]} color={C.deep} />
+  </group>;
+}
 
 function Wall({ width }: { width: number }) {
   return (
@@ -182,8 +259,8 @@ function Stairs() {
   return (
     <group>
       {Array.from({ length: steps }, (_, i) => (
-        <mesh key={i} position={[0, 0.09 + i * 0.18, -i * 0.28]} castShadow>
-          <boxGeometry args={[1.2, 0.18, 0.28]} />
+        <mesh key={i} position={[0, (i + 1) * 0.09, -i * 0.28]} castShadow receiveShadow>
+          <boxGeometry args={[1.2, (i + 1) * 0.18, 0.28]} />
           <Mat color={C.body} roughness={0.7} />
         </mesh>
       ))}
@@ -233,7 +310,7 @@ function TreeBig() {
 
 function Rock() {
   return (
-    <mesh position={[0, 0.22, 0]} castShadow scale={[1.2, 0.75, 1]} rotation={[0, 0.6, 0]}>
+    <mesh position={[0, 0.24522, 0]} castShadow scale={[1.2, 0.75, 1]} rotation={[0, 0.6, 0]}>
       <dodecahedronGeometry args={[0.35, 0]} />
       <Mat color={C.deep} roughness={0.9} />
     </mesh>
@@ -247,11 +324,11 @@ function Bush() {
         <sphereGeometry args={[0.32, 14, 12]} />
         <Mat color={C.leaf} roughness={0.9} />
       </mesh>
-      <mesh position={[-0.28, 0.2, 0.1]} castShadow>
+      <mesh position={[-0.28, 0.22, 0.1]} castShadow>
         <sphereGeometry args={[0.22, 12, 10]} />
         <Mat color={C.leaf} roughness={0.9} />
       </mesh>
-      <mesh position={[0.26, 0.22, -0.08]} castShadow>
+      <mesh position={[0.26, 0.24, -0.08]} castShadow>
         <sphereGeometry args={[0.24, 12, 10]} />
         <Mat color={C.leaf} roughness={0.9} />
       </mesh>
@@ -263,61 +340,69 @@ function Bush() {
 
 function Car() {
   const wheel = (x: number, z: number) => (
-    <mesh key={`${x}${z}`} position={[x, 0.3, z]} rotation={[0, 0, Math.PI / 2]} castShadow>
-      <cylinderGeometry args={[0.3, 0.3, 0.2, 20]} />
-      <Mat color={'#2c3138'} roughness={0.9} />
-    </mesh>
-  );
-  return (
-    <group>
-      {/* 车身 + 座舱（前挡略收） */}
-      <mesh position={[0, 0.55, 0]} castShadow>
-        <boxGeometry args={[4.2, 0.5, 1.75]} />
-        <Mat color={C.body} roughness={0.4} />
+    <group key={`${x}/${z}`} position={[x, 0.315, z]} rotation={[Math.PI / 2, 0, 0]}>
+      <mesh castShadow>
+        <cylinderGeometry args={[0.315, 0.315, 0.22, 24]} />
+        <Mat color="#292d33" roughness={0.9} />
       </mesh>
-      <mesh position={[-0.25, 0.98, 0]} castShadow scale={[1, 1, 0.94]}>
-        <boxGeometry args={[2.1, 0.42, 1.75]} />
-        <Mat color={C.glass} roughness={0.25} />
+      <mesh>
+        <cylinderGeometry args={[0.205, 0.205, 0.23, 16]} />
+        <Mat color={C.metal} />
       </mesh>
-      {wheel(-1.35, 0.85)}{wheel(1.35, 0.85)}{wheel(-1.35, -0.85)}{wheel(1.35, -0.85)}
     </group>
   );
+  return <group>
+    <Block at={[0, 0.59, 0]} size={[4.2, 0.52, 1.75]} color={C.body} />
+    <Block at={[-0.14, 1.105, 0]} size={[1.95, 0.52, 1.59]} color={C.glass} />
+    <Block at={[-0.14, 1.385, 0]} size={[1.95, 0.05, 1.63]} color={C.body} />
+    {[-1, 1].map((side) => <group key={side}>
+      <mesh position={[-0.14 + side * 1.145, 1.094, 0]} rotation={[0, 0, side * 0.62]} castShadow>
+        <boxGeometry args={[0.056, 0.66, 1.59]} />
+        <Mat color={C.glass} roughness={0.25} />
+      </mesh>
+      <Block at={[-0.14, 1.1, side * 0.8]} size={[0.084, 0.53, 0.035]} color={C.deep} />
+      <Block at={[2.102, 0.7, side * 0.58]} size={[0.03, 0.13, 0.46]} color={C.lamp} name="headlamp" />
+      <Block at={[-2.102, 0.68, side * 0.62]} size={[0.03, 0.15, 0.39]} color="#a94b44" />
+    </group>)}
+    <Block at={[2.106, 0.505, 0]} size={[0.022, 0.155, 0.9]} color={C.glass} />
+    {wheel(-1.35, 0.85)}{wheel(1.35, 0.85)}{wheel(-1.35, -0.85)}{wheel(1.35, -0.85)}
+  </group>;
 }
 
 function Bicycle() {
-  const wheel = (x: number) => (
-    <mesh key={x} position={[x, 0.34, 0]} rotation={[0, 0, 0]} castShadow>
-      <torusGeometry args={[0.32, 0.025, 10, 28]} />
-      <Mat color={'#3a4048'} roughness={0.8} />
+  const wheel = (x: number) => <group key={x} position={[x, 0.345, 0]}>
+    <mesh castShadow>
+      <torusGeometry args={[0.32, 0.025, 8, 32]} />
+      <Mat color="#30373e" roughness={0.8} />
     </mesh>
-  );
-  return (
-    <group rotation={[0, 0, 0]}>
-      {wheel(-0.52)}{wheel(0.52)}
-      {/* 车架三角 */}
-      <mesh position={[-0.05, 0.55, 0]} rotation={[0, 0, 0.55]} castShadow>
-        <cylinderGeometry args={[0.02, 0.02, 0.62, 8]} />
-        <Mat color={C.metal} />
-      </mesh>
-      <mesh position={[0.22, 0.55, 0]} rotation={[0, 0, -0.5]} castShadow>
-        <cylinderGeometry args={[0.02, 0.02, 0.6, 8]} />
-        <Mat color={C.metal} />
-      </mesh>
-      <mesh position={[0.08, 0.72, 0]} rotation={[0, 0, 1.57]} castShadow>
-        <cylinderGeometry args={[0.02, 0.02, 0.5, 8]} />
-        <Mat color={C.metal} />
-      </mesh>
-      {/* 车把 + 座垫 */}
-      <mesh position={[0.5, 0.92, 0]} rotation={[1.57, 0, 0]} castShadow>
-        <cylinderGeometry args={[0.018, 0.018, 0.36, 8]} />
-        <Mat color={C.metal} />
-      </mesh>
-      <mesh position={[-0.28, 0.9, 0]} castShadow scale={[1.6, 0.5, 1]}>
-        <sphereGeometry args={[0.07, 12, 10]} />
-        <Mat color={'#2c3138'} />
-      </mesh>
-    </group>
-  );
+    {[0, Math.PI / 3, -Math.PI / 3].map((angle) => (
+      <group key={angle} rotation={[0, 0, angle]}>
+        <Rod from={[0, -0.32, 0]} to={[0, 0.32, 0]} radius={0.005} />
+      </group>
+    ))}
+  </group>;
+  const rear: Vec3 = [-0.52, 0.345, 0], front: Vec3 = [0.52, 0.345, 0];
+  const crank: Vec3 = [-0.09, 0.29, 0], seat: Vec3 = [-0.24, 0.8, 0], stem: Vec3 = [0.35, 0.815, 0];
+  return <group>
+    {wheel(rear[0])}{wheel(front[0])}
+    <Rod from={rear} to={seat} />
+    <Rod from={rear} to={crank} />
+    <Rod from={crank} to={seat} />
+    <Rod from={seat} to={stem} />
+    <Rod from={crank} to={stem} />
+    <Rod from={stem} to={front} />
+    <Rod from={stem} to={[0.32, 1.01, 0]} />
+    <Rod from={[0.32, 1.01, -0.265]} to={[0.32, 1.01, 0.265]} color={C.glass} />
+    <Rod from={seat} to={[-0.265, 0.92, 0]} />
+    <mesh position={[-0.265, 0.92, 0]} castShadow scale={[1.6, 0.5, 1]}>
+      <sphereGeometry args={[0.07, 12, 10]} />
+      <Mat color="#2c3138" />
+    </mesh>
+    <mesh position={crank} rotation={[Math.PI / 2, 0, 0]}>
+      <cylinderGeometry args={[0.094, 0.094, 0.042, 16]} />
+      <Mat color={C.deep} />
+    </mesh>
+  </group>;
 }
 
 function StreetLamp() {
@@ -353,6 +438,7 @@ function Bench() {
   return (
     <group>
       {leg(-0.7)}{leg(0.7)}
+      {[-0.7, 0.7].map((x) => <Rod key={x} from={[x, 0.32, -0.18]} to={[x, 0.8, -0.26]} color={C.deep} radius={0.023} />)}
       {[-0.14, 0, 0.14].map((z) => (
         <mesh key={z} position={[0, 0.42, z]} castShadow>
           <boxGeometry args={[1.6, 0.045, 0.1]} />
@@ -360,8 +446,8 @@ function Bench() {
         </mesh>
       ))}
       {[0.62, 0.76].map((y) => (
-        <mesh key={y} position={[0, y, -0.22]} rotation={[-0.22, 0, 0]} castShadow>
-          <boxGeometry args={[1.6, 0.045, 0.1]} />
+        <mesh key={y} position={[0, y, -0.19 - (y - 0.62) * 0.16]} rotation={[-0.16, 0, 0]} castShadow>
+          <boxGeometry args={[1.6, 0.1, 0.045]} />
           <Mat color={C.wood} roughness={0.7} />
         </mesh>
       ))}
@@ -372,11 +458,11 @@ function Bench() {
 function TrashBin() {
   return (
     <group>
-      <mesh position={[0, 0.38, 0]} castShadow>
+      <mesh position={[0, 0.375, 0]} castShadow>
         <cylinderGeometry args={[0.22, 0.18, 0.75, 18]} />
         <Mat color={C.body} roughness={0.7} />
       </mesh>
-      <mesh position={[0, 0.78, 0]} castShadow>
+      <mesh position={[0, 0.775, 0]} castShadow>
         <cylinderGeometry args={[0.24, 0.24, 0.05, 18]} />
         <Mat color={C.deep} />
       </mesh>
@@ -392,8 +478,8 @@ function ArrowMarker() {
         <planeGeometry args={[0.18, 0.7]} />
         <meshBasicMaterial color={C.arrow} transparent opacity={0.85} side={THREE.DoubleSide} />
       </mesh>
-      <mesh position={[0, 0, -0.5]} rotation={[-Math.PI / 2, 0, 0]}>
-        <circleGeometry args={[0.24, 3]} />
+      <mesh name="arrow-tip" position={[0, 0, 0.47]} rotation={[-Math.PI / 2, 0, 0]}>
+        <circleGeometry args={[0.24, 3, -Math.PI / 2]} />
         <meshBasicMaterial color={C.arrow} transparent opacity={0.85} side={THREE.DoubleSide} />
       </mesh>
     </group>
@@ -408,6 +494,10 @@ function PropBody({ assetId }: { assetId: string }) {
     case 'table-square': return <TableSquare />;
     case 'table-round': return <TableRound />;
     case 'sofa': return <Sofa />;
+    case 'bed': return <Bed />;
+    case 'floor-lamp': return <FloorLamp />;
+    case 'door-frame': return <DoorFrame />;
+    case 'window-wall': return <WindowWall />;
     case 'wall-2m': return <Wall width={2} />;
     case 'wall-3m': return <Wall width={3} />;
     case 'column': return <Column />;
@@ -430,8 +520,9 @@ export const PropMesh = forwardRef<THREE.Group, {
   prop: PropTransform;
   selected: boolean;
   onSelect: (id: string, obj: THREE.Object3D) => void;
-}>(function PropMesh({ prop, selected, onSelect }, _ref) {
+}>(function PropMesh({ prop, selected, onSelect }, ref) {
   const groupRef = useRef<THREE.Group>(null);
+  useImperativeHandle(ref, () => groupRef.current!, []);
   const rotation: [number, number, number] = prop.rotation ?? [0, prop.rotationY, 0];
   const scale: [number, number, number] = prop.scaleXYZ ?? [prop.scale, prop.scale, prop.scale];
   return (
@@ -448,11 +539,12 @@ export const PropMesh = forwardRef<THREE.Group, {
     >
       <PropBody assetId={prop.assetId} />
       {/* 脚下指示圈 —— 与素体同款交互语言，用青灰区分道具。 */}
-      <mesh position={[0, 0.001, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+      <mesh name="stage-helper-ring" position={[0, 0.006, 0]} rotation={[-Math.PI / 2, 0, 0]} raycast={() => null}>
         <ringGeometry args={selected ? [0.24, 0.3, 32] : [0.24, 0.27, 32]} />
         <meshBasicMaterial
           color={selected ? '#9fb3c8' : '#64748b'}
           transparent
+          depthWrite={false}
           opacity={selected ? 0.85 : 0.35}
           side={THREE.DoubleSide}
         />

@@ -13,7 +13,7 @@ import { toRenderableMediaUrl } from '../../reference-media';
  * 视觉上跟其他节点完全一致:
  *   - 全卡片是 target 命中区(从任意位置释放连接都接得住)
  *   - 左右 + 泡泡仅在 hover / 选中时浮出
- *   - 卡内主体显示 overlay 关闭时落下的「编辑器预览图」(editorPreview)
+ *   - 卡内主体显示 保存草稿或确认构图时的「编辑器预览图」(editorPreview)
  *
  * 多机位输出不再挂在导演台自己身上 —— 「确认构图」第二次点击会**派生**
  * 出每机位一个 `compositionPreviewNode`,自动连线指向它们(neowow 同款)。
@@ -38,6 +38,7 @@ export type ActorPose = {
 };
 
 export type DirectorStageData = {
+  playhead?: number;
   characters?: Array<{
     id: string;
     assetId: string;
@@ -46,6 +47,11 @@ export type DirectorStageData = {
     rotationY: number;
     scale: number;
     pose?: ActorPose;
+    manualPose?: ActorPose;
+    motion?: import('./director-motion').Motion;
+    rotation?: [number, number, number];
+    scaleXYZ?: [number, number, number];
+    color?: string;
   }>;
   props?: Array<{
     id: string;
@@ -79,7 +85,7 @@ export type DirectorStageData = {
     height: number;
     timestamp: number;
   } | null;
-  /** 舞台环境设置(全景背景 / 标签 / 参考线)——关闭或确认构图时落盘。 */
+  /** 舞台环境设置(全景背景 / 标签 / 参考线)随场景一起保存。 */
   stageSettings?: {
     skyColor?: string;
     groundOpacity?: number;
@@ -89,7 +95,7 @@ export type DirectorStageData = {
     labelFontSize?: number;
     cameraGuides?: boolean;
   };
-  /** overlay 关闭时落下的主视口快照,作为节点主图. */
+  /** 保存草稿或确认构图时的主视口快照,作为节点主图. */
   editorPreview?: string;
   /** 每个机位独立的快照(派生 compositionPreviewNode 时用). */
   lastCaptures?: Record<string, {

@@ -36,13 +36,19 @@ type TaskEnqueuer interface {
 	Enqueue(ctx context.Context, p TaskGenerationPayload) (asynqTaskID string, err error)
 }
 
-type terminalFailureFinalizer interface {
-	FinalizeFailure(req application.GenerateRequest, err error, duration time.Duration)
+type enqueueFailurePublisher interface {
+	PublishEnqueueFailure(req application.GenerateRequest, err error)
 }
 
-func finalizeQueuedEnqueueFailure(finalizer terminalFailureFinalizer, req application.GenerateRequest, logID string, cause error) {
-	req.GenerationLogID = logID
-	finalizer.FinalizeFailure(req, cause, 0)
+func finalizeQueuedEnqueueFailure(q *sqlc.Queries, publisher enqueueFailurePublisher, req application.GenerateRequest, logID pgtype.UUID, cause error) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed, err := q.FailUnclaimedGeneration(ctx, logID, application.GenerationEnqueueFailure)
+	if changed && err == nil {
+		req.GenerationLogID = formatPgUUID(logID)
+		publisher.PublishEnqueueFailure(req, cause)
+	}
+	return changed, err
 }
 
 type Cache interface {
@@ -1861,33 +1867,13 @@ func (h *Handler) generate(ctx context.Context, input *generateInput) (*generate
 		return nil, toHTTPError(err)
 	}
 
-	// ─── Per-generation credit reserve ─────────────────────────────
-	// Resolve the per-model price and reserve it up-front so we can hard
-	// block (402) before doing any work. A terminal failure later refunds
-	// it (service / worker / reaper); a success keeps it. No-op when credit
-	// charging isn't wired or the model costs 0.
-	cost := h.svc.ResolveGenerationCost(req)
-	if cost > 0 {
-		reason := "reserve: " + input.Body.ServiceType + " " + input.Body.Model + " node=" + input.Body.NodeId
-		scope, rerr := h.svc.ReserveCredits(ctx, userIDStr, req.ProjectID, cost, reason)
-		if rerr != nil {
-			if errors.Is(rerr, application.ErrInsufficientCredits) {
-				return nil, huma.Error402PaymentRequired("积分不足，请充值或开通会员后重试")
-			}
-			if errors.Is(rerr, application.ErrInsufficientProjectCredits) {
-				return nil, huma.Error402PaymentRequired("项目积分不足，请联系画布管理员划转积分")
-			}
-			if errors.Is(rerr, application.ErrMemberQuotaExceeded) {
-				return nil, huma.Error402PaymentRequired("你的项目积分额度已用完，请联系画布管理员调整额度")
-			}
-			if errors.Is(rerr, application.ErrProjectCreditAccessDenied) {
-				return nil, huma.Error403Forbidden("无权使用该协作项目的积分")
-			}
-			return nil, huma.Error500InternalServerError("Failed to reserve credits: " + rerr.Error())
-		}
-		req.CreditCost = cost
-		req.CreditScope = scope
-		req.CreditReserved = h.svc.CreditChargingEnabled()
+	cost, err := h.svc.QuoteGeneration(&req)
+	if err != nil {
+		return nil, toHTTPError(err)
+	}
+	charge := generationCharge(h.svc, req, cost)
+	if charge.Amount > 0 && (h.q == nil || !userID.Valid) {
+		return nil, huma.Error503ServiceUnavailable("生成计费暂时不可用")
 	}
 
 	queued := h.tasks != nil && h.tasks.Enabled() && h.q != nil
@@ -1896,7 +1882,6 @@ func (h *Handler) generate(ctx context.Context, input *generateInput) (*generate
 		case h.generateLimiter <- struct{}{}:
 			defer func() { <-h.generateLimiter }()
 		case <-ctx.Done():
-			h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: canceled before slot")
 			return nil, huma.Error408RequestTimeout("Request canceled while waiting for a generation slot")
 		}
 	}
@@ -1908,13 +1893,12 @@ func (h *Handler) generate(ctx context.Context, input *generateInput) (*generate
 		payload, err := json.Marshal(req)
 		var created bool
 		if err == nil {
-			logID, created, err = h.q.CreateGenerationOnce(ctx, submission, payload, queued)
+			logID, created, err = h.q.CreateGenerationOnce(ctx, submission, payload, queued, charge)
 		}
-		if err != nil || !created {
-			h.svc.RefundCredits(ctx, userIDStr, req.ProjectID, req.CreditScope, req.CreditCost, "refund: generation duplicate or persistence failure")
-			if err != nil {
-				return nil, generationSubmissionError(err)
-			}
+		if err != nil {
+			return nil, generationSubmissionError(err)
+		}
+		if !created {
 			return queuedGenerationResponse(ctx, logID), nil
 		}
 		req.GenerationLogID = formatPgUUID(logID)
@@ -1960,11 +1944,16 @@ func (h *Handler) enqueueGeneration(ctx context.Context, logID pgtype.UUID, req 
 		// refunds exactly once; a later duplicate call sees the same failed row
 		// rather than an orphan that remains "queued" for an hour.
 		enqueueErr := apperror.Wrap(apperror.CodeUpstreamUnavailable, application.GenerationEnqueueFailure, err)
-		finalizeQueuedEnqueueFailure(h.svc, req, logIDStr, enqueueErr)
+		changed, settleErr := finalizeQueuedEnqueueFailure(h.q, h.svc, req, logID, enqueueErr)
+		if settleErr == nil && !changed {
+			return queuedGenerationResponse(ctx, logID), nil
+		}
 		return nil, huma.Error503ServiceUnavailable(application.GenerationEnqueueFailure)
 	}
 	if asynqTaskID != "" {
-		_ = h.q.MarkGenerationLogAsynqTaskID(ctx, logID, asynqTaskID)
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = h.q.MarkGenerationLogAsynqTaskID(ackCtx, logID, asynqTaskID)
 	}
 	if h.cache != nil {
 		h.cache.Set(ctx, taskCacheKey(req.UserID, logIDStr), TaskItem{

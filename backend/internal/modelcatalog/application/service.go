@@ -40,6 +40,7 @@ import (
 	"ccy-canvas/backend/internal/modelcatalog/domain"
 	"ccy-canvas/backend/internal/platform/assetstore"
 	"ccy-canvas/backend/internal/platform/crypto"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 	"ccy-canvas/backend/internal/shared/apperror"
 	"ccy-canvas/backend/internal/shared/safehttp"
 
@@ -211,11 +212,10 @@ type Service struct {
 	assetQueue AssetPersistEnqueuer
 }
 
-// creditcharger mirrors credits/application.Charger as a local interface so
-// this package stays free of a credits import. main wires the concrete one.
+// The credit service only debits within the owning transaction. The durable
+// task repository is the single owner of all charge/refund transitions.
 type creditcharger interface {
 	Reserve(ctx context.Context, userID, projectID string, amount int32, reason string) (string, error)
-	Refund(ctx context.Context, userID, projectID, scope string, amount int32, reason string) error
 }
 
 // ErrInsufficientCredits is re-exported so the HTTP handler can detect it
@@ -345,66 +345,31 @@ func resolveCreditCost(schemaRaw []byte, model string) int32 {
 	return defaultCreditCost
 }
 
-// ResolveGenerationCost determines how many credits this request will cost
-// by selecting the same provider config the generation will use and reading
-// its configured price. Returns 0 when no provider can be resolved (the
-// generation will then fail on its own without having charged anything).
-func (s *Service) ResolveGenerationCost(req GenerateRequest) int32 {
-	candidates, err := s.buildCandidates(req)
-	if err != nil || len(candidates) == 0 {
-		return 0
+// QuoteGeneration validates the selected channel before reserving. A failed
+// lookup must not be mistaken for a free generation that can succeed later.
+func (s *Service) QuoteGeneration(req *GenerateRequest) (int32, error) {
+	candidates, err := s.buildCandidates(*req)
+	if err != nil {
+		return 0, err
 	}
-	// Scale the flat per-model price by the billable unit count (image → clamped
-	// output count) so a multi-output request reserves proportionally, not flat.
-	return resolveCreditCost(candidates[0].cfg.ParameterSchema, req.Model) * billableUnits(req)
+	if len(candidates) == 0 {
+		return 0, apperror.New(apperror.CodeInvalidInput, "没有可用的模型渠道")
+	}
+	channel := candidates[0].cfg
+	req.ProviderConfigID = channel.ID
+	amount := int64(resolveCreditCost(channel.ParameterSchema, req.Model)) * int64(billableUnits(*req))
+	if amount > math.MaxInt32 {
+		return 0, apperror.New(apperror.CodeInvalidInput, "模型积分设置超出可用范围")
+	}
+	return int32(amount), nil
 }
 
-// ReserveCredits deducts amount at submit. Returns ErrInsufficientCredits
-// when the balance can't cover it. No-op when charging isn't wired.
+// ReserveCredits must run inside the task/stream creation transaction.
 func (s *Service) ReserveCredits(ctx context.Context, userID, projectID string, amount int32, reason string) (string, error) {
 	if s.credits == nil || amount <= 0 || userID == "" {
-		return "personal", nil
+		return "", errors.New("invalid generation credit reservation")
 	}
 	return s.credits.Reserve(ctx, userID, projectID, amount, reason)
-}
-
-// RefundCredits returns amount after a terminal failure. Money-adjacent, so
-// it is deliberately NOT single-shot: it retries a few times on its own
-// background context (the caller's ctx is often already cancelled — a client
-// hang-up must never eat a refund). A refund that still fails after all
-// attempts is logged loudly as an invariant breach for manual reconciliation.
-func (s *Service) RefundCredits(ctx context.Context, userID, projectID, scope string, amount int32, reason string) {
-	if s.credits == nil || amount <= 0 || userID == "" {
-		return
-	}
-	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		lastErr = s.credits.Refund(rctx, userID, projectID, scope, amount, reason)
-		cancel()
-		if lastErr == nil {
-			return
-		}
-		log.Printf("[credits] refund attempt %d/3 failed for user %s amount %d (%s): %v", attempt, userID, amount, reason, lastErr)
-		time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-	}
-	log.Printf("[credits] INVARIANT BREACH: refund LOST after 3 attempts — user %s amount %d reason %q: %v (manual reconciliation required)", userID, amount, reason, lastErr)
-	// Observability only (no billing-logic change): surface the lost refund as an
-	// admin alert so ops can reconcile it manually, instead of it dying in a log
-	// nobody reads. Best-effort with a fresh context — the caller's may be done.
-	actx, acancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer acancel()
-	errMsg := "unknown"
-	if lastErr != nil {
-		errMsg = lastErr.Error()
-	}
-	s.CreateAdminAlert(actx, domain.AdminAlert{
-		ServiceType:  "credits",
-		ErrorCode:    "refund_lost",
-		ErrorMessage: fmt.Sprintf("退款丢失,需人工对账 — 用户 %s 金额 %d 原因 %q: %s", userID, amount, reason, errMsg),
-		Source:       "credits",
-		Severity:     "high",
-	})
 }
 
 // NewService creates a new model catalog Service.
@@ -1157,6 +1122,8 @@ type GenerateResult struct {
 	// multiple assets (e.g. wan2.7 组图 / n>1). Content == ContentList[0]. Empty
 	// for single-asset results; consumers should fall back to Content.
 	ContentList []string `json:"content_list,omitempty"`
+	// Original zero-based slots, including sparse previews before the first result arrives.
+	ResultIndices []int `json:"result_indices,omitempty"`
 	// AssetTemporary marks a result whose media is STILL on the provider's
 	// expiring upstream URL (staging failed → never re-hosted). Signals the
 	// frontend to run its client-side second-chance re-host unconditionally —
@@ -1419,7 +1386,10 @@ func (s *Service) StreamText(ctx context.Context, req GenerateRequest, onDelta f
 		baseURL = s.newAPI.baseURL
 		token = s.newAPI.token
 	}
-	return streamChatCompletions(ctx, baseURL, token, req.Model, req.Prompt, req.ReferenceImages, onDelta)
+	started := time.Now()
+	text, err := streamChatCompletions(ctx, baseURL, token, req.Model, req.Prompt, req.ReferenceImages, onDelta)
+	stagetiming.Observe("model_generation", time.Since(started), err)
+	return text, err
 }
 
 func (s *Service) generateTextViaNewAPI(ctx context.Context, req GenerateRequest) (*GenerateResult, error) {
@@ -1644,11 +1614,7 @@ func isTemporaryGeneratedAssetURL(rawURL string) bool {
 func (s *Service) Generate(callerCtx context.Context, req GenerateRequest) (*GenerateResult, error) {
 	candidates, err := s.buildCandidates(req)
 	if err != nil {
-		// No provider → terminal before any work. Guard the transition so the
-		// reaper can't also refund this same (still-'pending') row later.
-		if s.persistTerminalFailure(req.GenerationLogID, publicTaskErrorMessage(err), 0) {
-			s.RefundCredits(context.Background(), req.UserID, req.ProjectID, req.CreditScope, req.CreditCost, "refund: no provider "+req.GenerationLogID)
-		}
+		s.FinalizeFailure(req, err, 0)
 		return nil, err
 	}
 
@@ -1700,19 +1666,17 @@ func (s *Service) Generate(callerCtx context.Context, req GenerateRequest) (*Gen
 		}
 		// Legacy inline path runs once (no Asynq retry), so any error here is
 		// terminal. Route the failure through the guarded transition so the
-		// refund fires exactly once (the reaper may also try if our write was
-		// lost); the success path keeps the unconditional outcome write.
+		// refund fires exactly once even if the reaper races a late success.
 		if runErr != nil {
-			if s.persistTerminalFailure(req.GenerationLogID, publicTaskErrorMessage(runErr), duration) {
-				s.publishTaskEvent(req, nil, runErr, duration)
-				s.RefundCredits(context.Background(), req.UserID, req.ProjectID, req.CreditScope, req.CreditCost, "refund: generation failed "+req.GenerationLogID)
-			}
+			s.FinalizeFailure(req, runErr, duration)
 		} else if perr := s.persistGenerationOutcome(req.GenerationLogID, result, nil, duration, cacheHit); perr == nil {
 			s.publishTaskEvent(req, result, nil, duration)
 		} else if isMidjourneyFixedBatchRequest(req) {
 			// The legacy caller must not see success if the four-result record
 			// could not be saved. Keep the upstream checkpoint and staged files.
 			runErr = ErrMidjourneyResultPersistence
+		} else {
+			runErr = apperror.New(apperror.CodeUpstreamUnavailable, "生成结果尚未完成结算，请稍后在任务列表核对，避免重复提交")
 		}
 
 		doneCh <- genResult{result: result, err: runErr}
@@ -1800,26 +1764,13 @@ func (s *Service) GenerateInline(ctx context.Context, req GenerateRequest) (*Gen
 // exhausted. Keeping this out of GenerateInline lets transient failures be
 // retried silently without flashing the node to 'error' first.
 func (s *Service) FinalizeFailure(req GenerateRequest, err error, duration time.Duration) {
-	// Guard-transition the row to 'error'. We publish SSE and refund ONLY when
-	// this call actually performed the transition. If the reaper (or any other
-	// terminal path) already finalized this row, the guarded UPDATE is a no-op
-	// and we skip the refund — closing the worker-vs-reaper double-refund.
+	// The repository settles failure and refund in one guarded transaction.
+	// Publish only after it commits. Never refund again in the service.
 	if s.persistTerminalFailure(req.GenerationLogID, publicTaskErrorMessage(err), duration) {
 		s.publishTaskEvent(req, nil, err, duration)
-		s.RefundCredits(context.Background(), req.UserID, req.ProjectID, req.CreditScope, req.CreditCost, "refund: generation failed "+req.GenerationLogID)
 	}
 }
 
-// persistTerminalFailure writes a guarded terminal-failure outcome and reports
-// whether THIS call transitioned the row from an active state to 'error'. The
-// status-guarded UPDATE is a no-op when the row is already terminal, so a
-// refund gated on the returned bool fires exactly once even when several
-// failure paths (the worker's FinalizeFailure and the reaper) race on the same
-// task. Returns true when no persistence is wired (logID=="" / no repo) so
-// legacy and unit-test refund behavior is preserved. On a persistent write
-// error it returns false: we don't know whether we own the transition, so we
-// decline the refund and let the reaper's guarded path own it later — never
-// double-refunding.
 func (s *Service) persistTerminalFailure(logID, errMsg string, duration time.Duration) bool {
 	if logID == "" || s.repo == nil {
 		return true
@@ -1930,8 +1881,6 @@ func (s *Service) ReapStaleGenerations(ctx context.Context) (int, error) {
 			ProjectID:       row.ProjectID,
 			ServiceType:     row.ServiceType,
 		}, nil, errors.New(msg), age)
-		// Refund the credits reserved for this abandoned task.
-		s.RefundCredits(ctx, row.UserID, row.ProjectID, row.CreditScope, row.CreditCost, "refund: task reaped "+row.ID)
 	}
 	if reaped > 0 {
 		log.Printf("[modelcatalog] reaper marked %d stale generation(s) as error", reaped)
@@ -1977,6 +1926,7 @@ func (s *Service) runCandidateLoop(ctx context.Context, candidates []candidateCh
 	})
 	started := time.Now()
 	result, err := s.dispatchToVendor(ctx, c, req)
+	stagetiming.Observe("model_generation", time.Since(started), err)
 	duration := int(time.Since(started).Milliseconds())
 	s.recordChannelOutcome(ctx, req, c, int(connectionAttempt.Load()), err, duration)
 	return result, err
@@ -2057,6 +2007,7 @@ func (s *Service) publishTaskEventWithStatus(req GenerateRequest, result *Genera
 	resultURL := ""
 	assetTemporary := false
 	var resultURLs []string
+	var resultIndices []int
 	if err != nil {
 		status = "error"
 		errMsg = publicTaskErrorMessage(err)
@@ -2064,8 +2015,9 @@ func (s *Service) publishTaskEventWithStatus(req GenerateRequest, result *Genera
 		resultURL = result.Content
 		assetTemporary = result.AssetTemporary
 		if len(result.ContentList) > 1 {
-			resultURLs = result.ContentList
+			resultURLs = append([]string(nil), result.ContentList...)
 		}
+		resultIndices = append([]int(nil), result.ResultIndices...)
 	}
 	if forcedStatus != "" {
 		status = forcedStatus
@@ -2078,6 +2030,7 @@ func (s *Service) publishTaskEventWithStatus(req GenerateRequest, result *Genera
 		Status:         status,
 		ResultURL:      resultURL,
 		ResultURLs:     resultURLs,
+		ResultIndices:  resultIndices,
 		ErrorMsg:       errMsg,
 		DurationMs:     int(duration.Milliseconds()),
 		AssetTemporary: assetTemporary,

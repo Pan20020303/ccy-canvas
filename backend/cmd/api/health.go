@@ -43,7 +43,7 @@ SELECT count(*),
        (SELECT GREATEST(0,EXTRACT(EPOCH FROM now() - min(created_at)))::bigint
           FROM generation_logs WHERE status='queued'),
        (SELECT count(*) FROM generation_logs WHERE status='persisting'
-          AND asset_status='persisting' AND created_at < now() - interval '30 minutes')
+          AND asset_status='persisting' AND COALESCE(asset_persisting_since, asset_last_attempt_at) < now() - interval '30 minutes')
 FROM generation_logs WHERE created_at >= now() - interval '30 minutes'
   AND (asynq_task_id <> '' OR (status='error' AND error_msg=$1))`
 

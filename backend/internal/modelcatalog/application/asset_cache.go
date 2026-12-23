@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"ccy-canvas/backend/internal/platform/assetstore"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 	"ccy-canvas/backend/internal/shared/safehttp"
 
 	"github.com/google/uuid"
@@ -59,10 +60,13 @@ func StageRemoteAsset(ctx context.Context, remoteURL string) (StagedAsset, error
 }
 
 func StageRemoteAssetWithProviderAuth(ctx context.Context, remoteURL, providerBaseURL, apiKey string) (StagedAsset, error) {
-	return stageRemoteAsset(ctx, remoteURL, remoteAssetAuth{
+	started := time.Now()
+	asset, err := stageRemoteAsset(ctx, remoteURL, remoteAssetAuth{
 		providerBaseURL: providerBaseURL,
 		bearerToken:     apiKey,
 	})
+	stagetiming.Observe("asset_stage", time.Since(started), err)
+	return asset, err
 }
 
 func stageRemoteAsset(ctx context.Context, remoteURL string, auth remoteAssetAuth) (StagedAsset, error) {
@@ -248,7 +252,10 @@ func uploadStagedAsset(ctx context.Context, staged StagedAsset) (string, error) 
 	if strings.TrimSpace(staged.COSKey) == "" {
 		return "", fmt.Errorf("missing object key for staged asset")
 	}
-	return assetstore.UploadFile(ctx, staged.COSKey, staged.LocalPath, staged.ContentType)
+	started := time.Now()
+	url, err := assetstore.UploadFile(ctx, staged.COSKey, staged.LocalPath, staged.ContentType)
+	stagetiming.Observe("asset_upload", time.Since(started), err)
+	return url, err
 }
 
 func persistDataURI(uri string) (string, error) {

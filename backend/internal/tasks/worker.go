@@ -16,6 +16,7 @@ import (
 
 	modelapp "ccy-canvas/backend/internal/modelcatalog/application"
 	"ccy-canvas/backend/internal/platform/database/sqlc"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 	"ccy-canvas/backend/internal/shared/apperror"
 	skillsapp "ccy-canvas/backend/internal/skills/application"
 )
@@ -287,6 +288,10 @@ func (w *Worker) handleGeneration(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 
+	if p.EnqueuedAt > 0 && !started && row.Status != "retrying" {
+		stagetiming.Observe("queue_wait", elapsedSinceEnqueue(p), nil)
+	}
+
 	// Hand off to the model catalog. GenerateInline runs the upstream call
 	// synchronously using this ctx. On *success* it persists the result and
 	// publishes the SSE event itself; on *failure* it persists nothing and
@@ -491,6 +496,9 @@ func (w *Worker) handleAssetPersist(ctx context.Context, t *asynq.Task) error {
 		p.UserID, p.ProjectID, p.NodeID = row.UserID.String(), row.ProjectID, row.NodeID
 		p.ServiceType, p.StagingPath, p.StagingURL = row.ServiceType, row.StagingPath, row.StagingUrl
 		p.Retry = p.Retry || row.RetryCount > 0
+		if row.PersistingSince.Valid {
+			p.EnqueuedAt = row.PersistingSince.Time.Unix()
+		}
 	}
 	err := w.svc.PromoteStagedAssetForLog(ctx, modelapp.AssetPersistPayload{
 		ProjectID: p.ProjectID, Retry: p.Retry || attempt > 0,

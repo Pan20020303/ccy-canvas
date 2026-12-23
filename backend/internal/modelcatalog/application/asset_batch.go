@@ -39,13 +39,15 @@ func (s *Service) persistBatch(ctx context.Context, req GenerateRequest, result 
 		defer mu.Unlock()
 		previews[i] = url
 		ordered := make([]string, 0, n)
-		for _, v := range previews {
+		indices := make([]int, 0, n)
+		for index, v := range previews {
 			if v != "" {
 				ordered = append(ordered, v)
+				indices = append(indices, index)
 			}
 		}
 		if len(ordered) > 0 {
-			s.publishTaskEventWithStatus(req, &GenerateResult{Type: "url", Content: ordered[0], ContentList: ordered}, nil, time.Since(started), "persisting")
+			s.publishTaskEventWithStatus(req, &GenerateResult{Type: "url", Content: ordered[0], ContentList: ordered, ResultIndices: indices}, nil, time.Since(started), "persisting")
 		}
 	}
 	for range min(n, 3) {
@@ -83,6 +85,7 @@ func (s *Service) persistBatch(ctx context.Context, req GenerateRequest, result 
 	}
 	wg.Wait()
 	urls := make([]string, 0, n)
+	indices := make([]int, 0, n)
 	for i, entry := range entries {
 		if entry.err != nil {
 			if i == 0 || strict {
@@ -98,7 +101,9 @@ func (s *Service) persistBatch(ctx context.Context, req GenerateRequest, result 
 			result.promotedPaths = append(result.promotedPaths, entry.promotedPath)
 		}
 		urls = append(urls, entry.url)
+		indices = append(indices, i)
 	}
+	result.ResultIndices = indices
 	result.ContentList = urls
 	result.Content = urls[0]
 	if !out.cacheHit {

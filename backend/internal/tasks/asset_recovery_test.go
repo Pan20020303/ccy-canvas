@@ -18,7 +18,7 @@ func (r transferRows) ClaimAssetTransfers(context.Context) ([]sqlc.LoadGeneratio
 }
 
 func TestRecoverAssetTransfersSurvivesRedisInterruption(t *testing.T) {
-	row := sqlc.LoadGenerationAssetRow{ID: pgtype.UUID{Valid: true}, ProjectID: "canvas-B", StagingPath: "path", CosKey: "generated/output.png", CreatedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}}
+	row := sqlc.LoadGenerationAssetRow{ID: pgtype.UUID{Valid: true}, ProjectID: "canvas-B", StagingPath: "path", CosKey: "generated/output.png", PersistingSince: pgtype.Timestamptz{Time: time.Now(), Valid: true}}
 	calls := 0
 	enqueue := func(ctx context.Context, p AssetPersistPayload) (string, error) {
 		calls++

@@ -11,6 +11,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"ccy-canvas/backend/internal/canvassync"
 	creditapp "ccy-canvas/backend/internal/credits/application"
 	"ccy-canvas/backend/internal/platform/authn"
 	"ccy-canvas/backend/internal/platform/httpapi"
@@ -22,8 +23,9 @@ import (
 
 // Handler provides workspace HTTP operations.
 type Handler struct {
-	repo    *infrastructure.Repository
-	credits projectCreditService
+	repo      *infrastructure.Repository
+	credits   projectCreditService
+	canvasBus *canvassync.Bus
 }
 
 type projectCreditService interface {
@@ -42,6 +44,19 @@ func NewHandler(repo *infrastructure.Repository, credits ...projectCreditService
 		h.credits = credits[0]
 	}
 	return h
+}
+
+func (h *Handler) WithCanvasBus(bus *canvassync.Bus) *Handler {
+	h.canvasBus = bus
+	return h
+}
+
+// A committed revision is a best-effort resync hint, never an instruction
+// to advance an editor's optimistic lock without fetching the snapshot.
+func (h *Handler) publishRevision(projectID, uid string, version int32) {
+	if h.canvasBus != nil {
+		go h.canvasBus.Publish(projectID, canvassync.CanvasEvent{UID: uid, Version: version, TS: time.Now().UnixMilli()})
+	}
 }
 
 // --- response types ---
@@ -92,9 +107,6 @@ func toProjectItemAccess(p domain.ProjectAccess) ProjectItem {
 }
 
 func canManageMembers(role string) bool { return role == "creator" || role == "admin" }
-func canEditCanvas(role string) bool {
-	return role == "creator" || role == "admin" || role == "collaborator"
-}
 
 func toFolderItem(f domain.Folder) FolderItem {
 	return FolderItem{ID: f.ID, Name: f.Name, CreatedAt: f.CreatedAt}
@@ -535,7 +547,7 @@ func (h *Handler) saveCanvas(ctx context.Context, input *saveCanvasInput) (*save
 	if role == "" {
 		return nil, huma.Error403Forbidden("Access denied")
 	}
-	if !canEditCanvas(role) {
+	if !domain.CanEditCanvas(role) {
 		return nil, huma.Error403Forbidden("访问者为只读，无法保存画布")
 	}
 
@@ -550,6 +562,7 @@ func (h *Handler) saveCanvas(ctx context.Context, input *saveCanvasInput) (*save
 		return nil, apperror.Wrap(apperror.CodeInternal, "Failed to save canvas", err)
 	}
 
+	h.publishRevision(snap.ProjectID, claims.UserID, snap.Version)
 	out := &saveCanvasOutput{}
 	out.Body.Data = toCanvasData(*snap)
 	out.Body.RequestID = httpx.RequestIDFrom(ctx)
@@ -669,6 +682,9 @@ func (h *Handler) deleteProject(ctx context.Context, input *deleteProjectInput) 
 		deleted, refundedCredits, err = h.credits.DeleteProjectAndRefundCredits(ctx, claims.UserID, input.ID)
 	} else {
 		deleted, err = h.repo.DeleteProject(ctx, input.ID, claims.UserID)
+	}
+	if errors.Is(err,creditapp.ErrProjectCreditsPending){
+		return nil,huma.Error409Conflict("项目仍有生成积分待结算，请在生成任务和退款处理完成后再删除")
 	}
 	if err != nil {
 		return nil, apperror.Wrap(apperror.CodeInternal, "Failed to delete project", err)
@@ -1000,12 +1016,14 @@ func (h *Handler) listVersions(ctx context.Context, input *listVersionsInput) (*
 type saveVersionInput struct {
 	ID   string `path:"id" doc:"Project UUID"`
 	Body struct {
-		Label string `json:"label" maxLength:"120"`
+		Label           string `json:"label" maxLength:"120"`
+		ExpectedVersion *int32 `json:"expected_version,omitempty" minimum:"0" doc:"Required current canvas revision"`
 	}
 }
 
 type SaveVersionResult struct {
-	ID string `json:"id"`
+	ID      string `json:"id" doc:"Saved version ID, or the automatic backup ID on restore"`
+	Version int32  `json:"version" doc:"Current canvas revision after commit"`
 }
 
 type saveVersionOutput struct {
@@ -1016,39 +1034,63 @@ type saveVersionOutput struct {
 }
 
 func (h *Handler) saveVersion(ctx context.Context, input *saveVersionInput) (*saveVersionOutput, error) {
-	userID, err := h.requireProjectAccess(ctx, input.ID)
+	userID, err := versionWriter(ctx, input.Body.ExpectedVersion)
 	if err != nil {
 		return nil, err
 	}
-	id, err := h.repo.SaveVersion(ctx, input.ID, strings.TrimSpace(input.Body.Label), userID)
-	if err != nil {
-		return nil, apperror.Wrap(apperror.CodeInternal, "Failed to save version", err)
-	}
-	out := &saveVersionOutput{}
-	out.Body.Data.ID = id
-	out.Body.RequestID = httpx.RequestIDFrom(ctx)
-	return out, nil
+	result, err := h.repo.SaveVersion(ctx, input.ID, userID, strings.TrimSpace(input.Body.Label), *input.Body.ExpectedVersion)
+	return versionResponse(ctx, result, err)
 }
 
 type restoreVersionInput struct {
-	ID string `path:"id" doc:"Version UUID"`
+	ID   string `path:"id" doc:"Version UUID"`
+	Body *struct {
+		ProjectID       string `json:"project_id" format:"uuid"`
+		ExpectedVersion *int32 `json:"expected_version,omitempty" minimum:"0" doc:"Required current canvas revision"`
+	}
 }
 
-func (h *Handler) restoreVersion(ctx context.Context, input *restoreVersionInput) (*struct{}, error) {
-	projectID, nodes, edges, groups, ok := h.repo.GetVersionCanvas(ctx, input.ID)
-	if !ok {
-		return nil, huma.Error404NotFound("Version not found")
+func (h *Handler) restoreVersion(ctx context.Context, input *restoreVersionInput) (*saveVersionOutput, error) {
+	if input.Body == nil {
+		return nil, huma.Error409Conflict("缺少画布修订号，请保留编辑并更新客户端后重试")
 	}
-	userID, err := h.requireProjectAccess(ctx, projectID)
+	userID, err := versionWriter(ctx, input.Body.ExpectedVersion)
 	if err != nil {
 		return nil, err
 	}
-	// Auto-backup the current canvas first, so a restore is itself undoable.
-	_, _ = h.repo.SaveVersion(ctx, projectID, "恢复前自动备份", userID)
-	if _, err := h.repo.UpsertCanvasSnapshot(ctx, projectID, userID, nodes, edges, groups); err != nil {
-		return nil, apperror.Wrap(apperror.CodeInternal, "Failed to restore version", err)
+	result, err := h.repo.RestoreVersion(ctx, input.Body.ProjectID, userID, input.ID, *input.Body.ExpectedVersion)
+	if err == nil {
+		h.publishRevision(input.Body.ProjectID, userID, result.Version)
 	}
-	return nil, nil
+	return versionResponse(ctx, result, err)
+}
+
+func versionWriter(ctx context.Context, expected *int32) (string, error) {
+	claims, ok := authn.ClaimsFromContext(ctx)
+	if !ok {
+		return "", huma.Error401Unauthorized("Authentication required")
+	}
+	if expected == nil {
+		return "", huma.Error409Conflict("缺少画布修订号，请保留编辑并更新客户端后重试")
+	}
+	return claims.UserID, nil
+}
+
+func versionResponse(ctx context.Context, result infrastructure.VersionResult, err error) (*saveVersionOutput, error) {
+	switch {
+	case errors.Is(err, infrastructure.ErrCanvasEditDenied):
+		return nil, huma.Error403Forbidden("需要画布编辑权限")
+	case errors.Is(err, infrastructure.ErrCanvasVersionConflict):
+		return nil, huma.Error409Conflict("画布已更新，请先备份当前编辑再重新加载，未覆盖服务器内容")
+	case errors.Is(err, infrastructure.ErrCanvasVersionNotFound):
+		return nil, huma.Error404NotFound("Version not found")
+	case err != nil:
+		return nil, apperror.Wrap(apperror.CodeInternal, "Failed to write version", err)
+	}
+	out := &saveVersionOutput{}
+	out.Body.Data = SaveVersionResult{ID: result.ID, Version: result.Version}
+	out.Body.RequestID = httpx.RequestIDFrom(ctx)
+	return out, nil
 }
 
 type listFoldersOutput struct {

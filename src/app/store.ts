@@ -24,8 +24,9 @@ import { generate as apiGenerate, generateStream, modelServiceType, providerServ
 import { ApiClientError } from './api/client';
 import { taskMediaPatch } from './media-result-state';
 import { buildImageResultNodes, imageGalleryEntries, imageGallerySelectionPatch, imageResultGroupPatch, imageResultUrls, imageResultUrlUpgrade } from './image-result-group';
-import { batchTasksByNodeIds, getTask, listActiveTasks, cancelTask, type TaskItem } from './api/tasks';
-import { publishTaskUpdate, subscribeTaskUpdates, taskAccountSession, invalidateTaskAccountSession } from './task-events';
+import { createTaskRecovery, matchesRunWindow } from './task-recovery';
+import { getTask, cancelTask, type TaskItem } from './api/tasks';
+import { subscribeTaskUpdates, taskAccountSession, invalidateTaskAccountSession } from './task-events';
 import { saveHistoryToServer, deleteHistoryFromServer, listHistoryFromServer } from './api/history';
 import {
   saveAssetToServer, deleteAssetsFromServer, listAssetsFromServer,
@@ -43,6 +44,7 @@ import {
 import { computeGroupBounds } from './group-routing';
 import { canvasDocumentToken, retainCanvasArrayToken } from './canvas-document-token';
 import { createAssetSyncJournal, type AssetMutation, type AssetSyncState } from './asset-sync';
+import { canAcceptRemote, confirmedRemoteDocument, mergeRemoteDelta, type CanvasDelta } from './collab/remote-document';
 import { createBackgroundSave } from './canvas-background-save';
 import { readTextReply, resetTextPreviews, setTextPreview } from './text-generation';
 import { clearReferencePayloads, clearReferencePayloadValue, getReferencePayloadValue, isPublicHttpAssetUrl, isTransientBrowserMediaUrl, resolveBackendAssetUrl } from './reference-media';
@@ -74,6 +76,7 @@ export type NodeVersion = {
   /** 视频独有:海报封面,用于缩略图(没有的话用 url 自身的第一帧或占位). */
   thumbnail?: string;
   imageResults?: string[];
+  imageResultIndices?: number[];
   imageResultTaskId?: string;
   mediaTaskId?: string;
 };
@@ -345,7 +348,7 @@ type AppState = {
   /** Re-fetch the active project's canvas from the backend WITHOUT saving the
    *  current (stale) state first — used after a version restore so the restored
    *  snapshot isn't clobbered by the outgoing nodes. */
-  reloadActiveCanvas: () => Promise<void>;
+  reloadActiveCanvas: (minRevision?: number) => Promise<boolean>;
   saveCanvasToBackend: (options?: { keepalive?: boolean; force?: boolean }) => Promise<boolean>;
   canvasSaveStatus: 'idle' | 'saving' | 'saved' | 'error';
   canvasSaveError: string | null;
@@ -418,6 +421,7 @@ type AppState = {
   directorStageNodeId: string | null;
   openDirectorStage: (nodeId: string) => void;
   closeDirectorStage: () => void;
+  commitDirectorStage: (id: string, base: Node['data'], patch: Node['data'], previews: Node[]) => boolean;
   openSaveAssetDialog: (nodeId: string) => void;
   closeSaveAssetDialog: () => void;
   isAssetLibraryOpen: boolean;
@@ -443,16 +447,8 @@ type AppState = {
   updateNodeData: (nodeId: string, patch: Record<string, unknown>) => void;
   setNodePrimaryImage: (nodeId: string, url: string) => void;
   addNodeImagesToCanvas: (nodeId: string) => void;
-  /** 应用协作者广播过来的画布增量(实时同步)。合并式 upsert/remove，不压撤销、
-   *  保留本地选中/拖拽/尺寸等交互态。结构化入参以避免与 collab/canvas-sync 循环依赖。 */
-  applyRemoteCanvasDelta: (delta: {
-    nodesUpsert?: Node[];
-    nodesRemove?: string[];
-    edgesUpsert?: Edge[];
-    edgesRemove?: string[];
-    groupsUpsert?: Group[];
-    groupsRemove?: string[];
-  }) => void;
+  applyRemoteCanvasDelta: (delta: CanvasDelta) => boolean;
+  syncRemoteCanvas: (projectId: string, minRevision: number) => Promise<boolean>;
   /** 把指定版本调回成当前主图 —— 现在的 url 反过来进 versions[] 顶端,
    *  选中的 version.url 提升为当前 url. 节点其他 metadata (prompt 等)
    *  也一起切换,让面板里看到的提示词跟图对上. */
@@ -1069,24 +1065,6 @@ function readAgentPanelWidth(): number {
 }
 
 const generationTimeoutMs = 900 * 1000;
-const TASK_RESULT_RECOVERY_WINDOW_MS = generationTimeoutMs + 60 * 1000;
-
-// ─── Task recovery polling (Stage 2) ─────────────────────────────────────
-//
-// When a generation hits the client-side timeout, the upstream task may
-// still finish on the server (Stage 1 detaches it from the client ctx).
-// The poller runs every TASK_POLL_INTERVAL_MS and asks the backend for
-// the latest status of every node that's currently marked as running.
-// On 'success' / 'error' it flips the node's data accordingly and stops
-// tracking it. Singleton timer; starts on first runNode and survives
-// across multiple runs.
-
-const TASK_POLL_INTERVAL_MS = 8000;
-let taskPollerTimer: ReturnType<typeof setInterval> | null = null;
-// Tracks nodes the poller should watch. We need this because the store's
-// node list is the source of truth but we don't want to scan all nodes
-// every tick; the set is the working subset.
-const trackedTaskNodes = new Set<string>();
 const activeTaskStatuses = new Set(['queued', 'pending', 'running', 'retrying', 'persisting']);
 const successTaskStatuses = new Set(['success', 'succeeded', 'completed', 'done']);
 const errorTaskStatuses = new Set(['error', 'failed', 'failure', 'cancelled', 'canceled']);
@@ -1199,12 +1177,12 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
       && (data?.status === 'running' || data?.status === 'generating');
     if (!recoverableLegacyDepth) return;
   }
-  if (boundNode?.data.taskId === task.id && boundNode.data.status === 'cancelled') return;
+  if (!boundNode || !matchesRunWindow(boundNode, task, true)) return;
+  if (boundNode.data.taskId === task.id && boundNode.data.status === 'cancelled') return;
   if (task.status === 'cancelled' || task.status === 'canceled') {
     // Cancellation is terminal only after server confirmation. Keep its task
     // identity so delayed queued events cannot reattach or restart tracking.
-    if (!boundNode || boundNode.data.taskId !== task.id) return;
-    trackedTaskNodes.delete(task.node_id);
+    if (boundNode.data.taskId !== task.id) return;
     setStore(state => {
       const nodes = state.nodes.map(node => node.id === task.node_id
         ? { ...node, data: { ...node.data, status: 'cancelled', taskId: task.id, taskPhase: 'cancelled', queuedAfterTimeout: false, error: undefined } }
@@ -1218,8 +1196,8 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
   const normalizedStatus = normalizeTaskStatus(task.status);
   if (normalizedStatus !== 'success' && normalizedStatus !== 'error') {
     if (normalizedStatus === 'active') {
-      const targetNode = getStore().nodes.find((n) => n.id === task.node_id);
-      const targetData = targetNode?.data as Record<string, unknown> | undefined;
+      const targetNode = boundNode;
+      const targetData = targetNode.data;
       const nodeTaskId = typeof targetData?.taskId === 'string' ? targetData.taskId : undefined;
       // A poll that started before completion can arrive after the success SSE.
       // Never roll a completed task back to its staging URL or running state.
@@ -1248,7 +1226,7 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
                         // persisted value stays env-agnostic and download /
                         // capture paths don't double-wrap it.
                         ...(task.service_type === 'image'
-                          ? imageResultGroupPatch((node.data ?? {}) as Record<string, unknown>, task.result_url, task.result_urls, task.id)
+                          ? imageResultGroupPatch((node.data ?? {}) as Record<string, unknown>, task.result_url, task.result_urls, task.id, Date.now(), { indices: task.result_indices, preview: true })
                           : taskMediaPatch((node.data ?? {}) as Record<string, unknown>, task.result_url, task.id)),
                         assetStatus: task.status,
                         assetSyncing: true,
@@ -1268,35 +1246,10 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
     }
     return; // still pending — leave node alone
   }
-  const targetNode = getStore().nodes.find((n) => n.id === task.node_id);
-  if (!targetNode) {
-    trackedTaskNodes.delete(task.node_id);
-    return;
-  }
-  const targetData = targetNode.data as Record<string, unknown>;
+  const targetData = boundNode.data;
   const currentStatus = targetData?.status;
   const nodeTaskId = typeof targetData?.taskId === 'string' ? (targetData.taskId as string) : undefined;
-  // F4: stale-write guard. If the node is now bound to a *different* task
-  // id than this incoming result, the result belongs to a superseded run
-  // (e.g. the user re-ran the node while the old task was still finishing,
-  // and an SSE/poll event for the old task arrived late). Dropping it stops
-  // an old generation from clobbering the node's current one. We leave
-  // tracking intact — the current task is still in flight.
-  if (nodeTaskId && task.id && nodeTaskId !== task.id) {
-    return;
-  }
-  if (!nodeTaskId) {
-    const runningStartedAt = typeof targetData?.runningStartedAt === 'number' ? targetData.runningStartedAt : 0;
-    const taskCreatedAt = task.created_at ? Date.parse(task.created_at) : NaN;
-    const taskHasComparableTimestamp = Number.isFinite(taskCreatedAt);
-    const taskMatchesCurrentRunWindow =
-      runningStartedAt <= 0 ||
-      (taskHasComparableTimestamp && taskCreatedAt + TASK_RESULT_RECOVERY_WINDOW_MS >= runningStartedAt) ||
-      (!taskHasComparableTimestamp && targetData?.queuedAfterTimeout === true);
-    if ((currentStatus !== 'running' && currentStatus !== 'generating') || !taskMatchesCurrentRunWindow) {
-      return;
-    }
-  }
+  if (!nodeTaskId && currentStatus !== 'running' && currentStatus !== 'generating') return;
   const queuedAfterTimeout = targetData?.queuedAfterTimeout === true;
   const isSameQueuedTask = queuedAfterTimeout && (!nodeTaskId || nodeTaskId === task.id);
   // Orphan recovery: the node has the same taskId on file but never got
@@ -1309,9 +1262,6 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
   const isCompletedImageRefresh = normalizedStatus === 'success' && task.service_type === 'image'
     && currentStatus === 'done' && nodeTaskId === task.id;
   if (currentStatus !== 'running' && currentStatus !== 'generating' && !isSameQueuedTask && !isOrphanedRecovery && !isCompletedImageRefresh) {
-    // The node has already moved on (user ran a new generation, or the
-    // success path already handled it). Drop tracking and skip.
-    trackedTaskNodes.delete(task.node_id);
     return;
   }
 
@@ -1350,7 +1300,7 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
             ...(isUrl
               ? {
                   ...(task.service_type === 'image'
-                    ? imageResultGroupPatch(prevData, resultUrl, task.result_urls, task.id, nextTs)
+                    ? imageResultGroupPatch(prevData, resultUrl, task.result_urls, task.id, nextTs, { indices: task.result_indices })
                     : { ...taskMediaPatch(prevData, resultUrl, task.id, nextTs), originalUrl: task.result_url }),
                 }
               : { content: resultUrl, output: resultUrl }),
@@ -1413,331 +1363,35 @@ function applyTaskResultToNode(task: TaskItem, getStore: () => AppState, setStor
       } as never);
     }
   }
-  trackedTaskNodes.delete(task.node_id);
+
 }
 
-/** One tick of the task poller. Fetches the latest status for every
- *  tracked node and calls applyTaskResultToNode on each non-pending row.
- *  Silent on network errors — a failed poll just leaves nodes in their
- *  current 'running' state until the next tick. */
-async function pollTrackedTasks(getStore: () => AppState, setStore: (updater: (state: AppState) => Partial<AppState>) => void) {
-  if (storageUserId && !getStore().canvasHydrated) return;
-  const isCurrentContext = captureTaskContext(getStore);
-  // Reconcile the tracked set with what's actually in the store: keep
-  // actively running nodes and queued-after-timeout nodes that may have
-  // been restored as idle from a saved canvas snapshot.
-  //
-  // ALSO include "orphan" nodes — ones that have a taskId on file but
-  // never received a result url. These happen when a long generation
-  // (4 min+ video) completes while the user has the tab closed or has
-  // already refreshed past the snapshot: the SSE event is missed and
-  // the snapshot says status='idle', so without this clause the result
-  // would silently fall through the cracks and the node would stay
-  // empty forever even though the backend succeeded.
-  const runningNodeIds = getStore().nodes
-    .filter((n) => {
-      const data = n.data as Record<string, unknown>;
-      const status = data?.status;
-      // Text streams have no backend job to poll or recover by node ID.
-      if (status === 'cancelled' || (n.type === 'textNode' && !data.taskId)) return false;
-      if (status === 'running' || status === 'generating') return true;
-      if (data?.queuedAfterTimeout === true) return true;
-      const taskId = typeof data?.taskId === 'string' ? (data.taskId as string) : '';
-      const url = typeof data?.url === 'string' ? (data.url as string) : '';
-      const content = typeof data?.content === 'string' ? (data.content as string) : '';
-      const errored = status === 'error';
-      // Has a taskId on file, no settled output (url / content), and not
-      // already shown as a hard error → still waiting on a backend task.
-      return Boolean(taskId) && !url && !content && !errored;
-    })
-    .map((n) => n.id);
-
-  // Add any that aren't yet tracked (covers reload recovery).
-  for (const id of runningNodeIds) trackedTaskNodes.add(id);
-  // Drop any that have left running state.
-  for (const id of [...trackedTaskNodes]) {
-    if (!runningNodeIds.includes(id)) trackedTaskNodes.delete(id);
-  }
-
-  if (trackedTaskNodes.size === 0) return;
-
-  // Prefer per-task lookup for nodes that have a taskId saved (precise
-  // and avoids ambiguity if the user ran multiple generations on the
-  // same node). Fall back to batch-by-node-id for nodes without one.
-  const nodes = getStore().nodes;
-  const withTaskId: string[] = [];   // taskIds to fetch one-by-one
-  const nodeIdToTaskId = new Map<string, string>();
-  const withoutTaskId: string[] = [];
-
-  for (const nodeId of trackedTaskNodes) {
-    const node = nodes.find((n) => n.id === nodeId);
-    const taskId = (node?.data as Record<string, unknown> | undefined)?.taskId as string | undefined;
-    if (taskId) {
-      withTaskId.push(taskId);
-      nodeIdToTaskId.set(nodeId, taskId);
-    } else {
-      withoutTaskId.push(nodeId);
-    }
-  }
-
-  const requests: Promise<TaskItem[]>[] = [];
-  if (withoutTaskId.length > 0) {
-    requests.push(batchTasksByNodeIds(withoutTaskId, getStore().activeBackendProjectId ?? undefined).catch((err) => {
-      // eslint-disable-next-line no-console
-      console.warn('[taskPoller] batchTasksByNodeIds failed', err);
-      return [];
-    }));
-  }
-  for (const taskId of withTaskId) {
-    requests.push(getTask(taskId).then((t) => [t]).catch((err) => {
-      // eslint-disable-next-line no-console
-      console.warn('[taskPoller] getTask failed', { taskId, error: err });
-      return [];
-    }));
-  }
-
-  const results = await Promise.all(requests);
-  if (!isCurrentContext()) return;
-  for (const tasks of results) {
-    if (!Array.isArray(tasks)) continue;
-    for (const task of tasks) {
-      if (!task?.id || !task.node_id) continue;
-      // Older batch projections omit project_id. Resolve the precise task
-      // before binding an unscoped row to a copied canvas node.
-      const resolved = !task.project_id && nodes.find(node => node.id === task.node_id)?.data.taskId !== task.id
-        ? await getTask(task.id).catch(() => null) : task;
-      if (!isCurrentContext()) return;
-      if (resolved) publishTaskUpdate(resolved);
-    }
-  }
-}
-
-/** Start the recovery poller (idempotent — calling twice is a no-op).
- *  Bound to the store's get/set so the tick function can read & mutate
- *  state without taking the store as a parameter every call. */
-function ensureTaskPollerStarted(getStore: () => AppState, setStore: (updater: (state: AppState) => Partial<AppState>) => void) {
-  if (taskPollerTimer) return;
-  taskPollerTimer = setInterval(() => {
-    // Keep polling as a safety net even when SSE is connected. If a browser
-    // misses an event while the worker fails fast, the node still reconciles.
-    void pollTrackedTasks(getStore, setStore);
-    for (const view of generationViews.values()) {
-      if (view.valid() && !view.visible()) void pollTrackedTasks(view.get, view.set as never);
-    }
-  }, TASK_POLL_INTERVAL_MS);
-}
-
-// ─── SSE task-completion stream (Stage 3) ────────────────────────────────
-//
-// Subscribes once to /api/app/tasks/stream and converts each TaskEvent
-// into the same node-state mutation the poller would apply. When the
-// stream is healthy we let it push results in real time; when it
-// reconnects after an error we let the 8 s poller fill the gap until
-// the next event arrives.
-
-type TaskEventPayload = {
-  task_id: string;
-  node_id: string;
-  project_id?: string;
-  service_type: string;
-  status: string;
-  result_url: string;
-  result_urls?: string[];
-  error_msg: string;
-  duration_ms: number;
-  // 后端转存失败，result_url 仍是会过期/需鉴权的上游临时 URL → 前端必须二次转存。
-  asset_temporary?: boolean;
-};
-
-let taskEventSource: EventSource | null = null;
-let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-function applyTaskEventToNode(event: TaskEventPayload, getStore: () => AppState, setStore: (updater: (state: AppState) => Partial<AppState>) => void) {
-  // Reuse the poller's per-task application — they share semantics.
-  publishTaskUpdate(
-    {
-      id: event.task_id,
-      node_id: event.node_id,
-      project_id: event.project_id,
-      service_type: event.service_type,
-      model: '',
-      status: event.status,
-      result_url: event.result_url,
-      result_urls: event.result_urls,
-      error_msg: event.error_msg,
-      duration_ms: event.duration_ms,
-      created_at: '',
-      asset_temporary: event.asset_temporary,
-    },
-  );
-}
-
-function ensureTaskStreamStarted(getStore: () => AppState, setStore: (updater: (state: AppState) => Partial<AppState>) => void) {
-  if (taskEventSource) return;
-  const accountEpoch = taskAccountSession();
-
-  const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
-  const url = `${apiBaseUrl}/api/app/tasks/stream`;
-  try {
-    taskEventSource = new EventSource(url, { withCredentials: true });
-  } catch {
-    return; // EventSource not supported (e.g. SSR) — poller remains the safety net
-  }
-
-  taskEventSource.onopen = () => {
-    if (accountEpoch !== taskAccountSession()) return;
-    if (sseReconnectTimer) {
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = null;
-    }
-  };
-
-  taskEventSource.onmessage = (msg) => {
-    if (accountEpoch !== taskAccountSession()) return;
-    try {
-      const event = JSON.parse(msg.data) as TaskEventPayload;
-      if (event && typeof event === 'object' && event.node_id) {
-        applyTaskEventToNode(event, getStore, setStore);
-      }
-    } catch {
-      // Malformed frame — ignore; the poller will catch up on next tick.
-    }
-  };
-
-  taskEventSource.onerror = () => {
-    if (accountEpoch !== taskAccountSession()) return;
-    // Browser EventSource auto-retries by default, but if the server
-    // closed cleanly (4xx/auth) the connection goes back to CLOSED and
-    // never reopens. Close + reopen with backoff to cover both cases.
-    try { taskEventSource?.close(); } catch { /* */ }
-    taskEventSource = null;
-    if (sseReconnectTimer) return;
-    sseReconnectTimer = setTimeout(() => {
-      sseReconnectTimer = null;
-      ensureTaskStreamStarted(getStore, setStore);
-    }, 5000);
-  };
-}
-
-// ─── Active-task hydration on load (F10) ─────────────────────────────────
-//
-// Frontend task tracking used to rely entirely on the persisted node
-// snapshot (status:'running' nodes re-tracked on reload). If localStorage
-// was cleared — or the user opened the app in a different browser — an
-// in-flight generation became orphaned: the result landed in the DB but the
-// UI never reconciled it. This asks the backend "what's still running for
-// me?" and re-binds each active task to its canvas node, so the existing
-// poller/SSE machinery picks it back up. Nodes that haven't loaded yet
-// (canvas snapshot arrives async) are re-applied via a short-lived store
-// subscription.
-let activeTasksHydrated = false;
-
-// Reentrancy guard: applyActiveTasksToNodes calls setStore SYNCHRONOUSLY,
-// which notifies every store subscriber in the same tick. One of those
-// subscribers (registered by hydrateActiveTasks below) re-runs this very
-// function — and would infinitely recur through it. The guard makes any
-// reentrant call a no-op so the outer call can finish, its caller can
-// remove the applied ids from `pending`, and the next subscribe firing
-// will see an empty pending set and unsubscribe.
-let applyActiveTasksInFlight = false;
-
-function applyActiveTasksToNodes(
-  tasks: TaskItem[],
-  getStore: () => AppState,
-  setStore: (updater: (state: AppState) => Partial<AppState>) => void,
-): Set<string> {
-  if (applyActiveTasksInFlight) return new Set();
-  applyActiveTasksInFlight = true;
-  try {
-    const appliedNodeIds = new Set<string>();
-    const nodes = getStore().nodes;
-    const scopedTasks = tasks.filter(task => task.project_id
-      ? task.project_id === getStore().activeBackendProjectId
-      : nodes.some(node => node.id === task.node_id && node.data.taskId === task.id));
-    for (const task of scopedTasks) {
-      const node = nodes.find((n) => n.id === task.node_id);
-      if (!node) continue; // node not loaded yet — caller retries on change
-      appliedNodeIds.add(task.node_id);
-      trackedTaskNodes.add(task.node_id);
-    }
-    if (appliedNodeIds.size === 0) return appliedNodeIds;
-    const taskByNode = new Map(scopedTasks.map((t) => [t.node_id, t]));
-    setStore((state) => {
-      const nodes = state.nodes.map((node) => {
-        const task = taskByNode.get(node.id);
-        if (!task) return node;
-        const data = (node.data ?? {}) as Record<string, unknown>;
-        // Don't disturb a node that already finished or is already tracking
-        // this exact task.
-        if (data.status === 'running' && data.taskId === task.id) return node;
-        // Resume the timer from when the backend task actually started, not
-        // from "now" — otherwise refreshing the page resets the elapsed
-        // counter back to 0 even though the upstream task has been running
-        // for minutes. Falls back to current time if the timestamp can't be
-        // parsed.
-        const parsedStart = task.created_at ? Date.parse(task.created_at) : NaN;
-        const runningStartedAt = Number.isFinite(parsedStart) ? parsedStart : Date.now();
-        const taskPhase = task.status === 'queued' || task.status === 'pending'
-          ? 'queued'
-          : task.status === 'persisting'
-            ? 'persisting'
-            : 'generating';
-        return {
-          ...node,
-          data: { ...node.data, status: 'running', generationOwnerId: storageUserId, taskId: task.id, queuedAfterTimeout: true, taskPhase, error: undefined, runningStartedAt },
-        };
-      });
-      const projectStateById = syncActiveProjectState(state, { nodes }).projectStateById;
-      return {
-        nodes,
-        projectStateById,
-        ...syncActiveSpaceSnapshot(state, { projectStateById }),
-      };
+// Query the current editor and hidden generation views independently. Bind
+// only after a real server canvas has loaded, even on delayed workspace entry.
+const taskRecovery = createTaskRecovery(() => {
+  const views: Array<() => AppState> = [];
+  if (!storageUserId || useStore.getState().canvasHydrated) views.push(useStore.getState);
+  for (const view of generationViews.values()) if (view.valid() && !view.visible()) views.push(view.get);
+  return views;
+}, bindings => {
+  useStore.setState(state => {
+    let changed = false;
+    const nodes = state.nodes.map(node => {
+      const task = bindings.get(node.id);
+      if (!task || node.data.status === 'running' && node.data.taskId === task.id) return node;
+      const start = Date.parse(task.created_at);
+      const taskPhase = ['queued', 'pending'].includes(task.status) ? 'queued'
+        : task.status === 'persisting' ? 'persisting' : 'generating';
+      changed = true;
+      return { ...node, data: { ...node.data, status: 'running', generationOwnerId: storageUserId,
+        taskId: task.id, queuedAfterTimeout: true, taskPhase, error: undefined,
+        runningStartedAt: Number.isFinite(start) ? start : Date.now() } };
     });
-    return appliedNodeIds;
-  } finally {
-    applyActiveTasksInFlight = false;
-  }
-}
-
-async function hydrateActiveTasks(
-  getStore: () => AppState,
-  setStore: (updater: (state: AppState) => Partial<AppState>) => void,
-) {
-  if (activeTasksHydrated) return;
-  activeTasksHydrated = true;
-  const accountEpoch = taskAccountSession();
-  let tasks: TaskItem[];
-  try {
-    tasks = await listActiveTasks();
-  } catch {
-    return; // best-effort; the poller still covers locally-running nodes
-  }
-  if (accountEpoch !== taskAccountSession() || !tasks || tasks.length === 0) return;
-
-  // Two copied projects can share a node ID. Only consume the binding for
-  // the document that has actually finished hydrating.
-  const pending = new Map(tasks.map(t => [t.id, t]));
-  const rebind = () => {
-    if (!getStore().canvasHydrated) return;
-    const applied = applyActiveTasksToNodes([...pending.values()], getStore, setStore);
-    for (const [id, task] of pending) {
-      if (applied.has(task.node_id) && (!task.project_id || task.project_id === getStore().activeBackendProjectId)) pending.delete(id);
-    }
-  };
-  rebind();
-  if (pending.size === 0) return;
-
-  // Some target nodes haven't loaded yet (canvas snapshot is async). Re-apply
-  // as the store changes, then give up after a bounded window.
-  const unsubscribe = useStore.subscribe(() => {
-    if (accountEpoch !== taskAccountSession()) { unsubscribe(); return; }
-    if (pending.size === 0) { unsubscribe(); return; }
-    rebind();
-    if (pending.size === 0) unsubscribe();
+    if (!changed) return state;
+    const projectStateById = syncActiveProjectState(state, { nodes }).projectStateById;
+    return { nodes, projectStateById, ...syncActiveSpaceSnapshot(state, { projectStateById }) };
   });
-  setTimeout(() => unsubscribe(), 30000);
-}
+});
 
 let storageUserId = '';
 let resettingSession = false;
@@ -2081,16 +1735,7 @@ export async function bindStorageToUser(userId: string): Promise<void> {
   flushPendingPersist();
   storageUserId = userId;
   invalidateTaskAccountSession();
-  // Close the previous account's stream; an already queued browser callback
-  // still carries its old epoch and is ignored.
-  taskEventSource?.close();
-  taskEventSource = null;
-  if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-  sseReconnectTimer = null;
-  activeTasksHydrated = false;
-  if (taskPollerTimer) clearInterval(taskPollerTimer);
-  taskPollerTimer = null;
-  trackedTaskNodes.clear();
+  taskRecovery.stop();
   // Reset before reading storage, including on logout and when the new slot
   // is absent/corrupt. Never write the reset snapshot over an existing slot.
   resettingSession = true;
@@ -2104,9 +1749,7 @@ export async function bindStorageToUser(userId: string): Promise<void> {
   try { await useStore.persist.rehydrate(); }
   catch { /* blocked or corrupt local storage: keep the clean initial state */ }
   if (!current()) return;
-  ensureTaskPollerStarted(useStore.getState, useStore.setState as never);
-  ensureTaskStreamStarted(useStore.getState, useStore.setState as never);
-  void hydrateActiveTasks(useStore.getState, useStore.setState as never);
+  taskRecovery.start(useStore.getState);
   applyLightPrefsOverride();
 }
 
@@ -3029,17 +2672,17 @@ export const useStore = create<AppState>()(persist((set, get) => ({
     }
   },
 
-  reloadActiveCanvas: async () => {
+  reloadActiveCanvas: async (minRevision) => {
     const current = captureAccount();
     const id = get().activeBackendProjectId;
-    if (!id || get().backendSyncing) return;
+    if (!id || get().backendSyncing) return false;
     const wasHydrated = get().canvasHydrated;
     set({ backendSyncing: true });
     try {
       if (canvasSaveInFlight) await canvasSaveInFlight;
-      if (!current()) return;
+      if (!current()) return false;
       if (get().hasUnsavedCanvasChanges()) {
-        if (!await get().saveCanvasRecovery() || !current()) return;
+        if (!await get().saveCanvasRecovery() || !current()) return false;
         const draft = canvasDrafts.get(draftKey(id));
         if (draft) {
           protectedRecoveryIds.add(draft.snapshot.id);
@@ -3049,13 +2692,17 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       // No stale autosave may race the explicit server reload.
       set({ canvasHydrated: false });
       const canvas = await getCanvas(id);
-      if (!current() || get().activeBackendProjectId !== id) return;
-      savedCanvasVersions.set(draftKey(id), canvas.version);
+      if (!current() || get().activeBackendProjectId !== id) return false;
+      if (!canvas || (canvas.project_id && canvas.project_id !== id)
+        || !Array.isArray(canvas.nodes) || !Array.isArray(canvas.edges)
+        || !Number.isSafeInteger(canvas.version) || canvas.version < (minRevision ?? 0)) {
+        throw new Error('服务器尚未返回预期版本。');
+      }
       // Capture edits made during the fetch as well. saveCanvasRecovery does
       // not require hydration: it is a local backup, never a server write.
       while (canvasSignature(id, get().nodes, get().edges, get().groups) !== lastSavedCanvasSignature && !computeActiveProjectReadOnly(get())) {
         const before = get();
-        if (!await get().saveCanvasRecovery() || !current()) return;
+        if (!await get().saveCanvasRecovery() || !current()) return false;
         const draft = canvasDrafts.get(draftKey(id));
         if (draft) { protectedRecoveryIds.add(draft.snapshot.id); set({ canvasRecovery: draft.snapshot }); }
         if (get().nodes === before.nodes && get().edges === before.edges && get().groups === before.groups) break;
@@ -3064,6 +2711,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       const edges = sanitizeCanvasEdges(Array.isArray(canvas.edges) ? (canvas.edges as Edge[]) : []);
       const groups = Array.isArray(canvas.groups) ? (canvas.groups as Group[]) : [];
       lastSavedCanvasSignature = canvasSignature(id, nodes, edges, groups);
+      savedCanvasVersions.set(draftKey(id), canvas.version);
       canvasDrafts.delete(draftKey(id)); // the protected recovery now stands on its own
       set((state) => {
         const projectStateById = { ...state.projectStateById, [id]: createCanvasSnapshot(nodes, edges, groups) };
@@ -3075,8 +2723,10 @@ export const useStore = create<AppState>()(persist((set, get) => ({
           ...syncActiveSpaceSnapshot(state, { projectStateById }),
         };
       });
+      return true;
     } catch (error) {
       if (current()) set({ canvasSaveStatus: 'error', canvasSaveError: `重新加载失败，当前编辑仍保留：${error instanceof Error ? error.message : String(error)}` });
+      return false;
     } finally {
       if (current()) set({ backendSyncing: false, canvasHydrated: get().canvasHydrated || wasHydrated });
     }
@@ -3776,6 +3426,28 @@ export const useStore = create<AppState>()(persist((set, get) => ({
   directorStageNodeId: null,
   openDirectorStage: (nodeId) => set({ directorStageNodeId: nodeId }),
   closeDirectorStage: () => set({ directorStageNodeId: null }),
+  commitDirectorStage: (id, base, patch, previews) => {
+    const state = get();
+    const source = state.nodes.find(n=>n.id === id && n.type === 'directorStageNode');
+    if (!source || state.directorStageNodeId !== id || computeActiveProjectReadOnly(state)) return false;
+    // Compare the edited fields only. Moving or renaming the node from a
+    // second tab need not invalidate an expensive multi-camera capture.
+    if (Object.keys(patch).some(key=>source.data[key] !== base[key] &&
+      JSON.stringify(source.data[key]) !== JSON.stringify(base[key]))) return false;
+    const used = new Set(state.nodes.map(node=>node.id));
+    for (const preview of previews) {
+      if (used.has(preview.id)) return false;
+      used.add(preview.id);
+    }
+    const nodes = state.nodes.map(n => n === source ? {...source, data:{...source.data,...patch}} : n).concat(previews);
+    const edges = previews.reduce((result, preview) => addEdge({
+      source:id, target:preview.id, sourceHandle:null, targetHandle:null, type:'flow',
+    }, result), state.edges);
+    const { projectStateById } = syncActiveProjectState(state, { nodes, edges });
+    set({nodes, edges, projectStateById, undoStack:pushUndoState(state), redoStack:[],
+      directorStageNodeId:null, ...syncActiveSpaceSnapshot(state,{projectStateById})});
+    return true;
+  },
   isAssetLibraryOpen: false,
   setAssetLibraryOpen: (open) => set({ isAssetLibraryOpen: open }),
   canvasFocusRequest: null,
@@ -4170,54 +3842,37 @@ export const useStore = create<AppState>()(persist((set, get) => ({
       ...syncActiveSpaceSnapshot(state, { projectStateById }),
     };
   }),
-  applyRemoteCanvasDelta: (delta) => set((state) => {
-    // Merge a collaborator's delta into the local canvas. NO pushUndoState —
-    // remote edits aren't part of THIS user's undo history. Local interaction
-    // state (selection/drag/measured size) is preserved so a peer's edit never
-    // steals our selection or fights our drag.
-    const nodesRm = delta.nodesRemove?.length ? new Set(delta.nodesRemove) : null;
-    let nodes = nodesRm ? state.nodes.filter((n) => !nodesRm.has(n.id)) : state.nodes;
-    if (delta.nodesUpsert?.length) {
-      const localById = new Map(state.nodes.map((n) => [n.id, n]));
-      const byId = new Map(nodes.map((n) => [n.id, n]));
-      for (const incoming of delta.nodesUpsert) {
-        const local = localById.get(incoming.id) as (Node & { measured?: unknown }) | undefined;
-        if (local?.dragging) {
-          // Don't fight an in-progress LOCAL drag: keep our node until we release.
-          // Our drag-end broadcasts the final position; we pick up their edit next diff.
-          byId.set(incoming.id, local);
-          continue;
-        }
-        byId.set(incoming.id, (local
-          ? { ...incoming, selected: local.selected, measured: local.measured, width: local.width, height: local.height }
-          : incoming) as Node);
-      }
-      nodes = [...byId.values()];
+  applyRemoteCanvasDelta: (delta) => {
+    const state = get();
+    if (state.activeBackendProjectId && !canAcceptRemote(state, state.activeBackendProjectId)) return false;
+    const document = mergeRemoteDelta(state, delta, sanitizeCanvasEdges);
+    const projectStateById = syncActiveProjectState(state, document).projectStateById;
+    set({ ...document, projectStateById, undoStack: [], redoStack: [],
+      ...syncActiveSpaceSnapshot(state, { projectStateById }) });
+    return true;
+  },
+  syncRemoteCanvas: async (id, minRevision) => {
+    const current = captureTaskContext(get);
+    if (!canAcceptRemote(get(), id) || minRevision <= get().canvasRevision) return false;
+    try {
+      // A revision event is only a hint. Fetch the whole server document so
+      // missing, delayed or dropped SSE operations cannot silently disappear.
+      const canvas = await getCanvas(id);
+      const state = get();
+      if (!current()) return false;
+      const document = confirmedRemoteDocument(state, canvas, id, minRevision, canvasNodesForSave, sanitizeCanvasEdges);
+      if (!document) return false;
+      const projectStateById = syncActiveProjectState(state, document).projectStateById;
+      savedCanvasVersions.set(draftKey(id), canvas.version);
+      lastSavedCanvasSignature = canvasSignature(id, document.nodes, document.edges, document.groups);
+      set({ ...document, projectStateById, canvasRevision: canvas.version, undoStack: [], redoStack: [],
+        canvasSaveStatus: 'saved', canvasSaveError: null, ...syncActiveSpaceSnapshot(state, { projectStateById }) });
+      return true;
+    } catch {
+      // The old CAS version remains valid as the base of any local work.
+      return false;
     }
-    const edgesRm = delta.edgesRemove?.length ? new Set(delta.edgesRemove) : null;
-    let edges = edgesRm ? state.edges.filter((e) => !edgesRm.has(e.id)) : state.edges;
-    if (delta.edgesUpsert?.length) {
-      const byId = new Map(edges.map((e) => [e.id, e]));
-      for (const incoming of delta.edgesUpsert) byId.set(incoming.id, incoming as Edge);
-      edges = [...byId.values()];
-    }
-    edges = sanitizeCanvasEdges(edges);
-    const groupsRm = delta.groupsRemove?.length ? new Set(delta.groupsRemove) : null;
-    let groups = groupsRm ? state.groups.filter((g) => !groupsRm.has(g.id)) : state.groups;
-    if (delta.groupsUpsert?.length) {
-      const byId = new Map(groups.map((g) => [g.id, g]));
-      for (const incoming of delta.groupsUpsert) byId.set(incoming.id, incoming as Group);
-      groups = [...byId.values()];
-    }
-    const projectStateById = syncActiveProjectState(state, { nodes, edges, groups }).projectStateById;
-    return {
-      nodes,
-      edges,
-      groups,
-      projectStateById,
-      ...syncActiveSpaceSnapshot(state, { projectStateById }),
-    };
-  }),
+  },
   updateNodeGenerationParams: (nodeId, patch, options) => set((state) => {
     const undoStack = pushUndoState(state);
     const nodes = state.nodes.map((node) => (
@@ -4664,8 +4319,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
 
     // Make sure the recovery poller is running. Idempotent — first call
     // wires up the interval, subsequent calls are no-ops.
-    ensureTaskPollerStarted(get, set as never);
-    trackedTaskNodes.add(nodeId);
+    taskRecovery.startPolling();
 
     try {
       const result = await apiGenerate({
@@ -4817,7 +4471,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
             ...syncActiveSpaceSnapshot(snapshot, { projectStateById }),
           };
         });
-        trackedTaskNodes.delete(nodeId);
+
         return;
       }
 
@@ -4865,7 +4519,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
         };
       });
       if (!isCurrentRun()) return;
-      trackedTaskNodes.delete(nodeId);
+
 
       // Add to history for the file manager panel.
       get().addHistory({
@@ -4926,7 +4580,7 @@ export const useStore = create<AppState>()(persist((set, get) => ({
             ...syncActiveSpaceSnapshot(snapshot, { projectStateById }),
           };
         });
-        trackedTaskNodes.delete(nodeId);
+
       }
     } finally {
       clearTimeout(timeout);
@@ -5119,6 +4773,9 @@ useCanvasPreferences.subscribe(({ values }) => {
 });
 useStore.subscribe((state, previous) => {
   if (state.activeBackendProjectId !== previous.activeBackendProjectId) cancelCanvasSubmissions();
+  if (state.canvasHydrated && (!previous.canvasHydrated || state.activeBackendProjectId !== previous.activeBackendProjectId)) {
+    taskRecovery.bind(state);
+  }
 });
 export const useActiveProjectReadOnly = (): boolean => useStore(computeActiveProjectReadOnly);
 
@@ -5129,4 +4786,4 @@ const unsubscribeTaskUpdates = subscribeTaskUpdates(task => {
     if (view.valid() && !view.visible()) applyTaskResultToNode(task, view.get, view.set as never);
   }
 });
-if (import.meta.hot) import.meta.hot.dispose(unsubscribeTaskUpdates);
+if (import.meta.hot) import.meta.hot.dispose(() => { unsubscribeTaskUpdates(); taskRecovery.stop(); });

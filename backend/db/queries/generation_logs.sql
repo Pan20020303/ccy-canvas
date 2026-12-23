@@ -8,8 +8,9 @@ UPDATE generation_logs
 SET status = $2,
     result_url = $3,
     error_msg = $4,
-    duration_ms = $5
-WHERE id = $1;
+    duration_ms = $5,
+    cache_hit = $6
+WHERE id = $1 AND status IN ('pending','queued','running','retrying');
 
 -- name: ListGenerationLogs :many
 SELECT id, user_id, node_id, service_type, model, prompt, status, result_url, error_msg, duration_ms, cost, created_at

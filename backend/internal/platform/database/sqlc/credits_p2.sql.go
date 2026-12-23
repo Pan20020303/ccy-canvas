@@ -22,7 +22,7 @@ const deductCreditBalanceIfEnough = `
 UPDATE credit_accounts
 SET current_balance = current_balance - $2,
     updated_at = now()
-WHERE user_id = $1 AND current_balance >= $2
+WHERE user_id = $1 AND status = 'active' AND current_balance >= $2
 RETURNING id, user_id, daily_quota, current_balance, status
 `
 

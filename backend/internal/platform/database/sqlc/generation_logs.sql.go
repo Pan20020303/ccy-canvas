@@ -244,7 +244,7 @@ SET status = $2,
     error_msg = $4,
     duration_ms = $5,
     cache_hit = $6
-WHERE id = $1
+WHERE id = $1 AND status IN ('pending','queued','running','retrying')
 `
 
 type UpdateGenerationLogResultParams struct {
@@ -257,7 +257,7 @@ type UpdateGenerationLogResultParams struct {
 }
 
 func (q *Queries) UpdateGenerationLogResult(ctx context.Context, arg UpdateGenerationLogResultParams) error {
-	_, err := q.db.Exec(ctx, updateGenerationLogResult,
+	return q.completeGeneration(ctx,updateGenerationLogResult,
 		arg.ID,
 		arg.Status,
 		arg.ResultUrl,
@@ -265,7 +265,6 @@ func (q *Queries) UpdateGenerationLogResult(ctx context.Context, arg UpdateGener
 		arg.DurationMs,
 		arg.CacheHit,
 	)
-	return err
 }
 
 // ─── Hand-written extensions (Stage 2: task recovery polling) ──────────

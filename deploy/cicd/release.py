@@ -189,29 +189,46 @@ def roll(config, target, recovering=False):
     public_probe(config, revision)
 
 
-def activate(config, target):
-    root = Path(config['root'])
-    old = (root / 'current').resolve(strict=True)
-    if target == old:
-        for port in (9090, 9091):
-            probe_instance(port, read(target / 'release.json')['commit'])
-        public_probe(config, read(target / 'release.json')['commit'])
-        event('already_active', release=target.name)
-        return
-    try:
-        roll(config, target)
-    except BaseException:
-        roll(config, old, recovering=True)
-        event('automatic_rollback_passed', release=old.name)
-        raise
-    previous = old if accepted(old) else next((p for p in accepted_releases(root) if p != target), None)
+def record_activation(root, target, verified):
+    previous = next((p for p in verified if p != target), None)
     if previous:
         symlink(root / 'previous', previous)
     else:
         (root / 'previous').unlink(missing_ok=True)
     atomic_json(root / 'state.json', {'current': target.name, 'previous': previous.name if previous else None,
                                      'commit': read(target / 'release.json')['commit'], 'format': 2})
-    event('activation_passed', release=target.name, previous=previous.name if previous else None)
+    return previous
+
+
+def activate(config, target):
+    root = Path(config['root'])
+    old = (root / 'current').resolve(strict=True)
+    verified = rollback_candidates(config, target)
+    # A lost confirmation can leave a healthy but unverified application
+    # running. It may carry traffic during the roll, never be the fallback.
+    fallback = next((p for p in verified if p != target), None)
+    already_active = target == old and (root / 'web').resolve() == target
+    try:
+        if already_active:
+            revision = read(target / 'release.json')['commit']
+            for port in SERVICES:
+                probe_instance(port, revision)
+            public_probe(config, revision)
+        else:
+            roll(config, target)
+        previous = record_activation(root, target, verified)
+    except BaseException:
+        # During a manual rollback from an unconfirmed release there may be
+        # only one verified build. Retry it, never revert to the unverified one.
+        if fallback is None and target in verified and not already_active:
+            fallback = target
+        if fallback is not None:
+            roll(config, fallback, recovering=True)
+            record_activation(root, fallback, [p for p in verified if p != target])
+            event('automatic_rollback_passed', release=fallback.name)
+        raise
+    event('already_active' if already_active else 'activation_passed', release=target.name,
+          previous=previous.name if previous else None)
 
 
 def sql(config, query):
@@ -338,12 +355,30 @@ def accepted_releases(root):
                   key=lambda path: (path / '.accepted.json').stat().st_mtime_ns, reverse=True)
 
 
-def check_compatibility(config, metadata):
+def incompatible_migration(metadata, applied):
     # Newer additive migrations may remain installed after an app rollback.
+    return next((name for name, digest in metadata['migrations'].items()
+                 if applied.get(name) != digest), None)
+
+
+def check_compatibility(config, metadata):
+    name = incompatible_migration(metadata, applied_migrations(config))
+    if name is not None:
+        raise RuntimeError(f'Incompatible or missing migration: {name}')
+
+
+def rollback_candidates(config, target):
+    root = Path(config['root'])
+    current = (root / 'current').resolve(strict=True)
     applied = applied_migrations(config)
-    for name, digest in metadata['migrations'].items():
-        if applied.get(name) != digest:
-            raise RuntimeError(f'Incompatible or missing migration: {name}')
+    verified = [p for p in accepted_releases(root)
+                if incompatible_migration(read(p / '.accepted.json'), applied) is None]
+    # Preserve the active verified release on a manual rollback. Otherwise
+    # accepted_releases already orders by most recent successful confirmation.
+    verified.sort(key=lambda p: p != current)
+    if not verified and not (current == target and (root / 'web').resolve() == target):
+        raise RuntimeError('No verified compatible rollback release. Reverify the active deployment first.')
+    return verified
 
 
 def upgrade_state(config):
@@ -414,7 +449,7 @@ def unpack(stream, destination, digest):
                 name = Path(member.name)
                 if name.parts and name.parts[0] in ('.accepted.json', '.accepted.next', '.sha256'):
                     raise RuntimeError('Release cannot supply gateway-owned metadata')
-                if name.is_absolute() or '..' in name.parts or not (member.isdir() or member.isfile()):
+                if name.anchor or '..' in name.parts or not (member.isdir() or member.isfile()):
                     raise RuntimeError('Unsafe archive member')
                 if name.as_posix() in names:
                     raise RuntimeError('Duplicate archive member')
@@ -525,6 +560,9 @@ def deploy(config, revision, digest, stream, require_confirmation=False):
         if release.exists() and (release / '.sha256').read_text().strip() != digest:
             raise RuntimeError('Immutable release already exists with different contents')
         candidate = release if release.exists() else temporary
+        # Stop before migrations if there is no safe way back. Activation
+        # repeats this check against the post-migration ledger before routing.
+        rollback_candidates(config, release)
         snapshot = backup(config)
         migrations(config, candidate)
         # Keep immutable hashed assets from previous releases available to open tabs.

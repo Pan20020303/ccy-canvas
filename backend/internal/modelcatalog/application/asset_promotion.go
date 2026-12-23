@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"ccy-canvas/backend/internal/platform/assetstore"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 )
 
 func (s *Service) PromoteStagedAssetForLog(ctx context.Context, p AssetPersistPayload) error {
@@ -21,7 +22,9 @@ func (s *Service) PromoteStagedAssetForLog(ctx context.Context, p AssetPersistPa
 	}
 	if url == "" {
 		var err error
+		started := time.Now()
 		url, err = assetstore.UploadFile(ctx, p.COSKey, p.StagingPath, p.ContentType)
+		stagetiming.Observe("asset_upload", time.Since(started), err)
 		if err != nil {
 			_ = s.repo.MarkGenerationLogAssetFailed(ctx, p.LogID, "persisting", "转存暂时失败，正在重试")
 			return err

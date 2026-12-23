@@ -212,3 +212,21 @@ describe('text generation transactions', () => {
     expect(useStore.getState().hasUnsavedCanvasChanges()).toBe(false);
   });
 });
+
+describe('out-of-order task events', () => {
+  it('uses the event slots for previews and final delivery, ignoring a replay of another job', async () => {
+    useStore.setState({nodes:[{...node(),data:{status:'running',taskId:'new'}}]});
+    const emit = (status:string, urls:string[], result_indices:number[], id='new') => {
+      eventSource.onmessage?.({data:JSON.stringify({...task(), task_id:id, status,
+        result_url:urls[0], result_urls:urls, result_indices})});
+    };
+    emit('persisting',['/staging-b.png','/staging-c.png'],[1,2]);
+    useStore.getState().setNodePrimaryImage('shared-id','/staging-c.png');
+    emit('success',['/final-a.png','/final-b.png','/final-c.png'],[0,1,2]);
+    emit('success',['/old.png'],[0],'old');
+    emit('persisting',['/late.png'],[1]);
+    expect(useStore.getState().nodes[0].data).toMatchObject({status:'done',taskId:'new',
+      imageResults:['/final-a.png','/final-b.png','/final-c.png'],url:'/final-c.png'});
+    expect(useStore.getState().history.map(h=>h.id)).toEqual(['gen-task-new']);
+  });
+});

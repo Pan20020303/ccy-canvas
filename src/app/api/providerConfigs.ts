@@ -1961,6 +1961,7 @@ export function generate(
  *  Cookies (ccy_session) go via credentials:'include'. */
 export function generateStream(
   body: {
+    request_id?: string;
     model: string;
     prompt: string;
     provider_config_id?: string;
@@ -1974,7 +1975,10 @@ export function generateStream(
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      ...body,
+      request_id: body.request_id || globalThis.crypto?.randomUUID?.() || `stream-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    }),
     signal,
   });
 }

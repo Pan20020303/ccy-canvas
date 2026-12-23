@@ -1,3 +1,4 @@
+import { measureStage } from "../stage-timing";
 import { sessionRequest } from "../session-request";
 import { apiClient, resolveApiUrl } from "./client";
 
@@ -229,7 +230,7 @@ export function deleteFolder(folderId: string): Promise<{ deleted: boolean }> {
 // ---------------------------------------------------------------------------
 
 export function getCanvas(projectId: string): Promise<CanvasData> {
-  return apiClient.get<CanvasData>(`/api/app/projects/${projectId}/canvas`);
+  return measureStage("canvas_fetch", () => apiClient.get<CanvasData>(`/api/app/projects/${projectId}/canvas`));
 }
 
 export function saveCanvas(

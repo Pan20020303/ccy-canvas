@@ -33,7 +33,7 @@ WHERE id = $1`, id, projectID)
 // ─── Multi-asset result list (migration 022) ──────────────────────────
 
 const setGenerationLogResultURLs = `
-UPDATE generation_logs SET result_urls = $2 WHERE id = $1
+UPDATE generation_logs SET result_urls = $2 WHERE id = $1 AND status IN ('pending','queued','running','retrying')
 `
 
 // SetGenerationLogResultURLs stores the full ordered result list (JSON-encoded
@@ -152,6 +152,7 @@ SET status = 'persisting',
     cos_key = $4,
     asset_status = 'persisting',
     asset_error = '',
+    asset_persisting_since = COALESCE(asset_persisting_since, NOW()),
     asset_last_attempt_at = NOW()
 WHERE id = $1 AND status IN ('pending','queued','running','retrying')
 `
@@ -189,11 +190,7 @@ WHERE id = $1 AND status = 'persisting'
 `
 
 func (q *Queries) MarkGenerationLogAssetReady(ctx context.Context, arg MarkGenerationLogAssetReadyParams) error {
-	tag, err := q.db.Exec(ctx, markGenerationLogAssetReady, arg.ID, arg.CosUrl, arg.DurationMs)
-	if err == nil && tag.RowsAffected() == 0 {
-		return pgx.ErrNoRows
-	}
-	return err
+	return q.completeGeneration(ctx, markGenerationLogAssetReady, arg.ID, arg.CosUrl, arg.DurationMs)
 }
 
 const markGenerationLogAssetFailed = `
@@ -208,26 +205,34 @@ WHERE id = $1 AND ($2 = 'temporary_url' OR status = 'persisting')
 `
 
 func (q *Queries) MarkGenerationLogAssetFailed(ctx context.Context, id pgtype.UUID, status string, errMsg string) error {
+	if status == "cos_failed" {
+		// An exhausted promotion still leaves the delivered local preview.
+		err := q.completeGeneration(ctx, markGenerationLogAssetFailed, id, status, errMsg)
+		if err == pgx.ErrNoRows {
+			return nil
+		}
+		return err
+	}
 	_, err := q.db.Exec(ctx, markGenerationLogAssetFailed, id, status, errMsg)
 	return err
 }
 
 type LoadGenerationAssetRow struct {
-	ProjectID   string
-	RetryCount  int32
-	ID          pgtype.UUID        `json:"id"`
-	UserID      pgtype.UUID        `json:"user_id"`
-	NodeID      string             `json:"node_id"`
-	ServiceType string             `json:"service_type"`
-	StagingPath string             `json:"staging_path"`
-	StagingUrl  string             `json:"staging_url"`
-	CosKey      string             `json:"cos_key"`
-	Status      string             `json:"status"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	ProjectID       string
+	RetryCount      int32
+	ID              pgtype.UUID        `json:"id"`
+	UserID          pgtype.UUID        `json:"user_id"`
+	NodeID          string             `json:"node_id"`
+	ServiceType     string             `json:"service_type"`
+	StagingPath     string             `json:"staging_path"`
+	StagingUrl      string             `json:"staging_url"`
+	CosKey          string             `json:"cos_key"`
+	Status          string             `json:"status"`
+	PersistingSince pgtype.Timestamptz `json:"asset_persisting_since"`
 }
 
 const loadGenerationAsset = `
-SELECT id, user_id, node_id, service_type, staging_path, staging_url, cos_key, status, created_at,
+SELECT id, user_id, node_id, service_type, staging_path, staging_url, cos_key, status, COALESCE(asset_persisting_since, asset_last_attempt_at, NOW()),
        COALESCE(request_payload->>'project_id', request_payload->>'ProjectID', ''), asset_retry_count
 FROM generation_logs
 WHERE id = $1
@@ -236,7 +241,7 @@ WHERE id = $1
 func (q *Queries) LoadGenerationAsset(ctx context.Context, id pgtype.UUID) (LoadGenerationAssetRow, error) {
 	row := q.db.QueryRow(ctx, loadGenerationAsset, id)
 	var i LoadGenerationAssetRow
-	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.StagingPath, &i.StagingUrl, &i.CosKey, &i.Status, &i.CreatedAt, &i.ProjectID, &i.RetryCount)
+	err := row.Scan(&i.ID, &i.UserID, &i.NodeID, &i.ServiceType, &i.StagingPath, &i.StagingUrl, &i.CosKey, &i.Status, &i.PersistingSince, &i.ProjectID, &i.RetryCount)
 	return i, err
 }
 
@@ -337,17 +342,13 @@ WHERE id = $1 AND status IN ('pending', 'queued', 'running', 'retrying')
 // the reaper's SELECT and this UPDATE, so a real success is never
 // clobbered. Returns the number of rows affected.
 func (q *Queries) MarkGenerationLogTimedOut(ctx context.Context, id pgtype.UUID, errMsg string) (int64, error) {
-	tag, err := q.db.Exec(ctx, markGenerationLogTimedOut, id, errMsg)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return q.failGeneration(ctx, id, markGenerationLogTimedOut, id, errMsg)
 }
 
 const markGenerationLogFailed = `
 UPDATE generation_logs
 SET status = 'error', error_msg = $2, duration_ms = $3
-WHERE id = $1 AND status IN ('pending', 'queued', 'running', 'retrying', 'persisting')
+WHERE id = $1 AND status IN ('pending', 'queued', 'running', 'retrying')
 `
 
 // MarkGenerationLogFailed flips a still-active row to 'error' with the given
@@ -357,11 +358,7 @@ WHERE id = $1 AND status IN ('pending', 'queued', 'running', 'retrying', 'persis
 // FinalizeFailure and the reaper) race on the same task. Returns the number of
 // rows affected.
 func (q *Queries) MarkGenerationLogFailed(ctx context.Context, id pgtype.UUID, errMsg string, durationMs int32) (int64, error) {
-	tag, err := q.db.Exec(ctx, markGenerationLogFailed, id, errMsg, durationMs)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return q.failGeneration(ctx, id, markGenerationLogFailed, id, errMsg, durationMs)
 }
 
 const listActiveGenerationsForUser = `

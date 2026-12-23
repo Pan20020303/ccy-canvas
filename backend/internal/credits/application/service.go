@@ -15,6 +15,7 @@ var (
 	ErrMemberQuotaExceeded        = errors.New("project member quota exceeded")
 	ErrProjectCreditAccessDenied  = errors.New("project credit access denied")
 	ErrInvalidProjectCreditAmount = errors.New("invalid project credit amount")
+	ErrProjectCreditsPending      = errors.New("project has outstanding generation credits")
 )
 
 const (
@@ -25,15 +26,6 @@ const (
 type AccountCreator interface {
 	CreateInitialAccount(ctx context.Context, userID string, dailyQuota int32, createdBy *string) error
 	GetSummary(ctx context.Context, userID string) (CreditSummary, error)
-}
-
-// Charger is the per-generation credit hook. Reserve atomically deducts at
-// submit (returns ErrInsufficientCredits if the balance can't cover it);
-// Refund returns the amount on a terminal failure. A successful generation
-// keeps the reserve — no explicit "charge" call is needed.
-type Charger interface {
-	Reserve(ctx context.Context, userID, projectID string, amount int32, reason string) (string, error)
-	Refund(ctx context.Context, userID, projectID, scope string, amount int32, reason string) error
 }
 
 type CreditSummary struct {

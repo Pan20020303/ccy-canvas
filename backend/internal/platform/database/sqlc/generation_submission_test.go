@@ -18,7 +18,8 @@ CREATE TABLE generation_logs (
     error_msg text, duration_ms int, cost numeric DEFAULT 0, created_at timestamptz DEFAULT now(),
     request_id uuid, request_payload jsonb
 );
-CREATE UNIQUE INDEX generation_request_key ON generation_logs(request_id) WHERE request_id IS NOT NULL;`)
+CREATE UNIQUE INDEX generation_request_key ON generation_logs(request_id) WHERE request_id IS NOT NULL;
+CREATE TABLE generation_request_aliases(request_id uuid PRIMARY KEY,generation_id uuid NOT NULL);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +30,7 @@ CREATE UNIQUE INDEX generation_request_key ON generation_logs(request_id) WHERE 
 		},
 		RequestID: runtimeUUID(),
 	}
-	payload := []byte(`{"project_id":"canvas-a","CreditCost":7,"credit_reserved":true}`)
+	payload := []byte(`{"project_id":"canvas-a"}`)
 	type outcome struct {
 		id      pgtype.UUID
 		req     pgtype.UUID
@@ -44,7 +45,7 @@ CREATE UNIQUE INDEX generation_request_key ON generation_logs(request_id) WHERE 
 		in.RequestID = runtimeUUID()
 		go func() {
 			<-start
-			id, created, err := q.CreateGenerationOnce(ctx, in, payload, true)
+			id, created, err := q.CreateGenerationOnce(ctx, in, payload, true, GenerationCharge{})
 			results <- outcome{id, in.RequestID, created, err}
 		}()
 	}
@@ -96,7 +97,7 @@ CREATE UNIQUE INDEX generation_request_key ON generation_logs(request_id) WHERE 
 AND request_payload #>> '{_upstream_task,task_id}'='job'
 AND request_payload->>'_upstream_provider_id'='provider'
 AND request_payload #>> '{_upstream_task,provider_config_id}'='provider'
-AND request_payload->>'CreditCost'='7' AND request_payload->>'project_id'='canvas-a'
+AND request_payload->>'CreditCost'='0' AND request_payload->>'project_id'='canvas-a'
 FROM generation_logs WHERE id=$1`, id).Scan(&intact)
 	if err != nil || !intact {
 		t.Fatalf("checkpoint/billing/project fields damaged: %v", err)
@@ -104,7 +105,7 @@ FROM generation_logs WHERE id=$1`, id).Scan(&intact)
 	copyInput := input
 	copyInput.RequestID, copyInput.ProjectID = runtimeUUID(), "canvas-b"
 	// Even a reused fingerprint must never match a different project.
-	copyID, inserted, err := q.CreateGenerationOnce(ctx, copyInput, []byte(`{"project_id":"canvas-b"}`), false)
+	copyID, inserted, err := q.CreateGenerationOnce(ctx, copyInput, []byte(`{"project_id":"canvas-b"}`), false, GenerationCharge{})
 	if err != nil || !inserted || copyID == id {
 		t.Fatalf("clone inherited original task: %v (created=%v) err=%v", copyID, inserted, err)
 	}
@@ -116,7 +117,7 @@ FROM generation_logs WHERE id=$1`, id).Scan(&intact)
 	}
 	changed := input
 	changed.RequestID, changed.InputKey = runtimeUUID(), "different-resolution"
-	if changedID, inserted, err := q.CreateGenerationOnce(ctx, changed, payload, true); err != nil || !inserted || changedID == id {
+	if changedID, inserted, err := q.CreateGenerationOnce(ctx, changed, payload, true, GenerationCharge{}); err != nil || !inserted || changedID == id {
 		t.Fatalf("changed input inherited original task: %v (created=%v) err=%v", changedID, inserted, err)
 	}
 	if _, err := pool.Exec(ctx, "UPDATE generation_logs SET status='success' WHERE id=$1", id); err != nil {

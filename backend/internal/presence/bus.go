@@ -116,7 +116,7 @@ func (b *Bus) Subscribe(projectID, uid string) (*Subscriber, []PresenceEvent, fu
 	snapshot := b.rosterLocked(projectID, uid)
 	b.mu.Unlock()
 
-	unsubscribe := func() {
+	unsubscribe := sync.OnceFunc(func() {
 		b.mu.Lock()
 		lastConn := false
 		if set, ok := b.subs[projectID]; ok {
@@ -143,7 +143,7 @@ func (b *Bus) Subscribe(projectID, uid string) (*Subscriber, []PresenceEvent, fu
 		if lastConn {
 			b.Publish(projectID, PresenceEvent{Type: "leave", UID: uid, TS: time.Now().UnixMilli()})
 		}
-	}
+	})
 	return sub, snapshot, unsubscribe
 }
 
@@ -214,6 +214,7 @@ func (b *Bus) StartBridge(ctx context.Context) {
 // handle updates the roster and fans the event out to local subscribers.
 func (b *Bus) handle(projectID string, ev PresenceEvent) {
 	b.mu.Lock()
+	defer b.mu.Unlock() // serialize nonblocking delivery with unsubscribe/close
 	room := b.roster[projectID]
 	if room == nil {
 		room = make(map[string]*rosterEntry)
@@ -227,13 +228,7 @@ func (b *Bus) handle(projectID string, ev PresenceEvent) {
 	} else {
 		room[ev.UID] = &rosterEntry{ev: ev, lastSeen: time.Now()}
 	}
-	receivers := make([]*Subscriber, 0, len(b.subs[projectID]))
 	for sub := range b.subs[projectID] {
-		receivers = append(receivers, sub)
-	}
-	b.mu.Unlock()
-
-	for _, sub := range receivers {
 		select {
 		case sub.ch <- ev:
 		default:

@@ -53,3 +53,40 @@ describe('grouped image result state', () => {
     expect(patch).toEqual({ imageResults: ['/uploads/a.png', '/uploads/b.png'] });
   });
 });
+
+describe('sparse image delivery', () => {
+  const staged = (n: number) => '/uploads/staging/generated/2026-12/12345678-1234-1234-1234-12345678900' + n + '.png';
+  const final = (n: number) => staged(n).replace('/uploads/staging', 'https://cdn.myqcloud.com');
+  const task = 'batch';
+  function deliver(data: Record<string, unknown>, incoming: string[], ids?: number[], preview = false) {
+    return { ...data, ...imageResultGroupPatch(data, incoming[0], incoming, task, 50, { indices: ids, preview }) };
+  }
+  it.each(['all','skip','repeat','permutation','legacy'])('keeps the selected third image after %s delivery', mode => {
+    let data = deliver({}, [staged(2), staged(3)], [1, 2], true);
+    data = { ...data, ...imageGallerySelectionPatch(data, staged(3)) };
+    if (mode === 'all') data = deliver(data, [staged(1), staged(2), staged(3)], [0, 1, 2], true);
+    if (mode === 'repeat') data = deliver(data, [staged(2)], [1], true);
+    if (mode === 'permutation') data = deliver(data, [final(3), final(1), final(2)], [2, 0, 1]);
+    else data = deliver(data, [final(1), final(2), final(3)], mode === 'legacy' ? undefined : [0, 1, 2]);
+    expect(data.url).toBe(final(3));
+    expect(data.imageResults).toEqual([final(1), final(2), final(3)]);
+    expect(imageGalleryEntries(data).map(entry => entry.url)).toEqual(data.imageResults);
+  });
+  it('honors stable slots even for custom CDN names while removing discarded results', () => {
+    let data = deliver({}, ['/uploads/staging/generated/b.png','/uploads/staging/generated/c.png'], [1, 2], true);
+    data = { ...data, ...imageGallerySelectionPatch(data, '/uploads/staging/generated/c.png') };
+    const urls = ['https://gallery.test/a','https://gallery.test/c'];
+    data = deliver(data, urls, [0, 2]);
+    expect(data).toMatchObject({ imageResults: urls, imageResultIndices: [0, 2], url: urls[1] });
+    data = deliver(data, [urls[0]], [0]);
+    expect(data.imageResults).toBeUndefined();
+    expect(data.url).toBe(urls[0]);
+  });
+  it('retains one out-of-order result through promotion and does not reuse another slot', () => {
+    let data = deliver({}, [staged(3)], [2], true);
+    data = deliver(data, [staged(1)], [0], true);
+    expect(data).toMatchObject({ imageResults:[staged(1),staged(3)], url:staged(3) });
+    data = deliver(data, [final(1), final(2), final(3)]);
+    expect(data).toMatchObject({ imageResults:[final(1), final(2), final(3)], url:final(3) });
+  });
+});

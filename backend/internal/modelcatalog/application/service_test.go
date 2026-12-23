@@ -1293,10 +1293,10 @@ func newCreditTestService(repo Repository, charger creditcharger) *Service {
 // FinalizeFailure must refund exactly once, and only when it actually
 // transitioned the row to terminal — so the worker and the reaper can't both
 // refund the same task (the double-refund this fix targets).
-func TestFinalizeFailureRefundsOnlyWhenItWinsTheTransition(t *testing.T) {
+func TestFinalizeFailureLeavesRefundInsideRepositoryTransaction(t *testing.T) {
 	req := GenerateRequest{UserID: "u1", CreditCost: 5, GenerationLogID: "log-1"}
 
-	t.Run("transition won -> refund once", func(t *testing.T) {
+	t.Run("transition won -> no second refund outside transaction", func(t *testing.T) {
 		charger := &fakeCharger{}
 		repo := &fakeRepository{markFailedTransitioned: true}
 		svc := newCreditTestService(repo, charger)
@@ -1306,8 +1306,8 @@ func TestFinalizeFailureRefundsOnlyWhenItWinsTheTransition(t *testing.T) {
 		if repo.markFailedCalls != 1 {
 			t.Fatalf("markFailedCalls = %d, want 1", repo.markFailedCalls)
 		}
-		if charger.refunds != 1 || charger.refundAmount != 5 {
-			t.Fatalf("refunds = %d (amount %d), want 1 (amount 5)", charger.refunds, charger.refundAmount)
+		if charger.refunds != 0 {
+			t.Fatalf("unexpected independent refund after terminal commit: %d", charger.refunds)
 		}
 	})
 

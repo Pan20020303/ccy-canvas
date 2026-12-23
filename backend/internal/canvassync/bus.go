@@ -18,11 +18,13 @@ import (
 	"sync"
 )
 
-// CanvasEvent is one broadcast frame: an opaque canvas delta authored by UID.
+// CanvasEvent carries either a client delta or a server-confirmed revision.
+// A nonzero Version and null Ops tell peers to fetch the committed snapshot.
 type CanvasEvent struct {
-	UID string          `json:"uid"`
-	Ops json.RawMessage `json:"ops"`
-	TS  int64           `json:"ts"`
+	UID     string          `json:"uid"`
+	Ops     json.RawMessage `json:"ops"`
+	TS      int64           `json:"ts"`
+	Version int32           `json:"version,omitempty"`
 }
 
 // EventTransport is the cross-replica fan-out interface. *events.RedisTransport
@@ -142,20 +144,26 @@ func (b *Bus) StartBridge(ctx context.Context) {
 
 // handle fans the event out to local subscribers (best-effort, non-blocking).
 func (b *Bus) handle(projectID string, ev CanvasEvent) {
+	// Unsubscribe closes the channel under the write lock. Keep each
+	// nonblocking send inside this read section, including overflow handling.
 	b.mu.RLock()
-	receivers := make([]*Subscriber, 0, len(b.subs[projectID]))
+	defer b.mu.RUnlock()
 	for sub := range b.subs[projectID] {
-		receivers = append(receivers, sub)
-	}
-	b.mu.RUnlock()
-
-	for _, sub := range receivers {
 		select {
 		case sub.ch <- ev:
 		default:
-			// Slow consumer: drop this frame rather than block. Canvas ops are
-			// order-sensitive, so a drop can cause divergence until the next
-			// full-snapshot save/load resyncs — an accepted best-effort tradeoff.
+			// Slow consumers can miss deltas. Prefer the revision hint so
+			// they have a chance to recover via a full snapshot.
+			if ev.Version > 0 {
+				select {
+				case <-sub.ch:
+				default:
+				}
+				select {
+				case sub.ch <- ev:
+				default:
+				}
+			}
 		}
 	}
 }

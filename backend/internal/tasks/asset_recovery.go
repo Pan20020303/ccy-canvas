@@ -33,7 +33,7 @@ func transferPayload(row sqlc.LoadGenerationAssetRow) AssetPersistPayload {
 		ProjectID: row.ProjectID, ServiceType: row.ServiceType,
 		StagingPath: row.StagingPath, StagingURL: row.StagingUrl, COSKey: row.CosKey,
 		ContentType: mime.TypeByExtension(filepath.Ext(row.CosKey)),
-		EnqueuedAt:  row.CreatedAt.Time.Unix(), Retry: true,
+		EnqueuedAt:  row.PersistingSince.Time.Unix(), Retry: true,
 	}
 }
 

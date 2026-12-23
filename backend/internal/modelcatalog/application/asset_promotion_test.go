@@ -120,7 +120,9 @@ func TestBatchPreviewArrivesBeforeSlowFirstResult(t *testing.T) {
 	}()
 	select {
 	case preview := <-sub.Events():
-		if preview.Status != "persisting" || preview.ProjectID != req.ProjectID || preview.ResultURL == "" {
+		if preview.Status != "persisting" || preview.ProjectID != req.ProjectID || preview.ResultURL == "" ||
+			len(preview.ResultIndices) != 1 || preview.ResultIndices[0] <= 0 || preview.ResultIndices[0] >= len(urls) ||
+			urls[preview.ResultIndices[0]] != preview.ResultURL {
 			t.Errorf("bad preview %+v", preview)
 		}
 	case <-time.After(2 * time.Second):
@@ -130,7 +132,7 @@ func TestBatchPreviewArrivesBeforeSlowFirstResult(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if len(r.ContentList) != 4 || !reflect.DeepEqual(r.ContentList[1:], urls[1:]) || r.Content != r.ContentList[0] {
+	if !reflect.DeepEqual(r.ResultIndices, []int{0, 1, 2, 3}) || len(r.ContentList) != 4 || !reflect.DeepEqual(r.ContentList[1:], urls[1:]) || r.Content != r.ContentList[0] {
 		t.Fatal(r.ContentList)
 	}
 }

@@ -1,3 +1,5 @@
+import {measureStage} from './stage-timing';
+import {packMediaZip, type ZipEntry} from './media-zip';
 import {fetchMediaBlob} from './media-transfer';
 import {extractOriginalMediaUrl,getReferencePayloadValue,toRenderableMediaUrl} from './reference-media';
 
@@ -51,7 +53,7 @@ export async function buildDownloadZip(items:DownloadItem[],options:{
  const stop=()=>master.abort(signal.reason);
  signal.addEventListener('abort',stop,{once:true});
  const failed:DownloadFailure[]=[];
- const files:Array<{name:string;bytes:Uint8Array}|undefined>=new Array(items.length);
+ const files:Array<ZipEntry|undefined>=new Array(items.length);
  let cursor=0,done=0,bytes=0,fatal:Error|undefined,lastProgress=0;
  const report=(force=false)=>{
   const now=Date.now();if(force||now-lastProgress>100){lastProgress=now;onProgress({phase:'fetch',done,total:items.length,bytes,percent:done/items.length*100});}
@@ -77,7 +79,7 @@ export async function buildDownloadZip(items:DownloadItem[],options:{
      },
     });
     master.signal.throwIfAborted();
-    files[index]={name:downloadEntryName(item,index,blob.type),bytes:new Uint8Array(await blob.arrayBuffer())};
+    files[index]={name:downloadEntryName(item,index,blob.type),blob};
    }catch(error){
     bytes-=ownedBytes;
     if(error instanceof BatchSizeError){fatal=error;master.abort(error);}
@@ -91,19 +93,16 @@ export async function buildDownloadZip(items:DownloadItem[],options:{
   report(true);
   await Promise.all(Array.from({length:Math.min(3,items.length)},worker));
   signal.throwIfAborted();if(fatal)throw fatal;
-  const succeeded=files.filter(Boolean).length;
+  const entries=files.filter((entry):entry is ZipEntry=>!!entry);
+  const succeeded=entries.length;
   if(!succeeded)return {blob:null,failed,succeeded:0};
-  const {default:JSZip}=await import('jszip');
-  signal.throwIfAborted();
-  const zip=new JSZip();
-  for(let i=0;i<files.length;i++){const file=files[i];if(file){zip.file(file.name,file.bytes);files[i]=undefined;}}
-  if(failed.length)zip.file('下载失败清单.txt',failed.map(f=>f.item.name+'：'+f.reason).join('\n'));
-  // Media is already compressed. STORE preserves the original bytes and
-  // avoids expensive recompression of large videos on the UI thread.
-  const blob=await zip.generateAsync({type:'blob',compression:'STORE',streamFiles:true},meta=>{
-   if(!signal.aborted)onProgress({phase:'zip',done,total:items.length,bytes,percent:meta.percent});
+  if(failed.length)entries.push({
+   name:'下载失败清单.txt',
+   blob:new Blob([failed.map(f=>f.item.name+'：'+f.reason).join('\n')]),
   });
-  signal.throwIfAborted();
+  const blob=await measureStage('zip_pack',()=>packMediaZip(entries,signal,percent=>{
+   onProgress({phase:'zip',done,total:items.length,bytes,percent});
+  }),signal);
   return {blob,failed,succeeded};
  }finally{signal.removeEventListener('abort',stop);master.abort();}
 }

@@ -26,6 +26,16 @@ func TestGenerationInputIdentity(t *testing.T) {
 		return input.InputKey
 	}
 	key := identity(base)
+	legacy := base
+	legacy.RequestID = "req-123-legacy"
+	one, err := newGenerationSubmission(user, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := newGenerationSubmission(user, legacy)
+	if err != nil || one.RequestID != two.RequestID {
+		t.Fatal("legacy browser request ID lost on retry")
+	}
 	retry := base
 	retry.RequestID, retry.GenerationLogID = uuid.NewString(), uuid.NewString()
 	retry.CreditCost, retry.CreditScope, retry.CreditReserved = 10, "project", true

@@ -1,16 +1,19 @@
 package adminsystem
 
 import (
-	"ccy-canvas/backend/internal/platform/assetstore"
 	"context"
-	"github.com/shirou/gopsutil/v4/cpu"
-	"github.com/shirou/gopsutil/v4/disk"
-	"github.com/shirou/gopsutil/v4/mem"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/mem"
+
+	"ccy-canvas/backend/internal/platform/assetstore"
+	"ccy-canvas/backend/internal/platform/stagetiming"
 )
 
 type Usage struct {
@@ -20,23 +23,24 @@ type Usage struct {
 	Percent   float64 `json:"percent"`
 }
 type ResourceSnapshot struct {
-	SampledAt         time.Time `json:"sampled_at"`
-	Hostname          string    `json:"hostname"`
-	OS                string    `json:"os"`
-	Arch              string    `json:"arch"`
-	CPUCores          int       `json:"cpu_cores"`
-	CPUPercent        *float64  `json:"cpu_percent"`
-	Memory            *Usage    `json:"memory"`
-	Disk              *Usage    `json:"disk"`
-	DiskPath          string    `json:"disk_path"`
-	UptimeSeconds     int64     `json:"uptime_seconds"`
-	GoVersion         string    `json:"go_version"`
-	HeapBytes         uint64    `json:"heap_bytes"`
-	HeapReservedBytes uint64    `json:"heap_reserved_bytes"`
-	RuntimeBytes      uint64    `json:"runtime_bytes"`
-	Goroutines        int       `json:"goroutines"`
-	GCCount           uint32    `json:"gc_count"`
-	Warnings          []string  `json:"warnings"`
+	SampledAt         time.Time          `json:"sampled_at"`
+	Hostname          string             `json:"hostname"`
+	OS                string             `json:"os"`
+	Arch              string             `json:"arch"`
+	CPUCores          int                `json:"cpu_cores"`
+	CPUPercent        *float64           `json:"cpu_percent"`
+	Memory            *Usage             `json:"memory"`
+	Disk              *Usage             `json:"disk"`
+	DiskPath          string             `json:"disk_path"`
+	UptimeSeconds     int64              `json:"uptime_seconds"`
+	GoVersion         string             `json:"go_version"`
+	HeapBytes         uint64             `json:"heap_bytes"`
+	HeapReservedBytes uint64             `json:"heap_reserved_bytes"`
+	RuntimeBytes      uint64             `json:"runtime_bytes"`
+	Goroutines        int                `json:"goroutines"`
+	GCCount           uint32             `json:"gc_count"`
+	Warnings          []string           `json:"warnings"`
+	StageTimings      stagetiming.Report `json:"stage_timings"`
 }
 type Metrics struct {
 	mu      sync.Mutex
@@ -93,6 +97,7 @@ func (m *Metrics) Snapshot(parent context.Context) ResourceSnapshot {
 	s.HeapReservedBytes = stats.HeapSys
 	s.RuntimeBytes = stats.Sys
 	s.GCCount = stats.NumGC
+	s.StageTimings = stagetiming.Snapshot()
 	s.SampledAt = time.Now().UTC()
 	m.cached = s
 	return s

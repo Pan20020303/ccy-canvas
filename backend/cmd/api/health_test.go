@@ -104,17 +104,16 @@ func TestGenerationQueueMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background())
-	_, err = tx.Exec(ctx, `CREATE TEMP TABLE generation_logs(status text,error_msg text,asynq_task_id text,asset_status text,created_at timestamptz) ON COMMIT DROP`)
+	_, err = tx.Exec(ctx, `CREATE TEMP TABLE generation_logs(status text,error_msg text,asynq_task_id text,asset_status text,created_at timestamptz,asset_persisting_since timestamptz,asset_last_attempt_at timestamptz) ON COMMIT DROP`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO generation_logs VALUES
+	_, err = tx.Exec(ctx, `INSERT INTO generation_logs (status,error_msg,asynq_task_id,asset_status,created_at) VALUES
 	   ('queued','','1','',now()-interval '15 minutes'),
 	   ('running','','2','',now()-interval '18 minutes'),
 	   ('error',$1,'','',now()-interval '5 minutes'),
 	   ('error','other failure','','',now()-interval '5 minutes'),
 	   ('error',$1,'','',now()-interval '31 minutes'),
-	   ('persisting','','3','persisting',now()-interval '31 minutes'),
 	   ('success','','4','ready',now()-interval '2 hours')`, application.GenerationEnqueueFailure)
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +126,15 @@ func TestGenerationQueueMetrics(t *testing.T) {
 		if h.Attempts != attempts || h.Failures != failures || h.OldestQueued != oldest || h.LateTransfers != overdue {
 			t.Fatalf("unexpected backlog %+v", h)
 		}
+	}
+	// A long-running generation only just entered transfer.
+	if _, err = tx.Exec(ctx, `INSERT INTO generation_logs VALUES ('persisting','','3','persisting',now()-interval '31 minutes',now(),now())`); err != nil {
+		t.Fatal(err)
+	}
+	check(3, 1, 900, 0)
+	// Even a fresh retry must leave a stalled transfer visible.
+	if _, err = tx.Exec(ctx, `UPDATE generation_logs SET asset_persisting_since=now()-interval '31 minutes' WHERE status='persisting'`); err != nil {
+		t.Fatal(err)
 	}
 	check(3, 1, 900, 1)
 	if _, err = tx.Exec(ctx, "UPDATE generation_logs SET status='success' WHERE status IN ('queued','persisting')"); err != nil {

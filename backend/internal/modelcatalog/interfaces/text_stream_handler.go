@@ -8,7 +8,8 @@
 //   - {"type":"done","content":"<full text>"}  terminal success
 //   - {"type":"error","message":"..."}  terminal failure
 // plus a `: connected` sentinel on open. Credits are reserved up-front (402
-// before the stream starts) and refunded only if the stream produced nothing.
+// before the stream starts). Empty output, a disconnect or interrupted
+// processing is refunded. Provider errors after useful partial text are billed.
 
 package interfaces
 
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	modelapp "ccy-canvas/backend/internal/modelcatalog/application"
 	"ccy-canvas/backend/internal/platform/database/sqlc"
@@ -48,6 +50,7 @@ func (rt *TextStreamRouter) RegisterChi(r chi.Router) {
 }
 
 type textStreamBody struct {
+	RequestID        string   `json:"request_id"`
 	Model            string   `json:"model"`
 	ProviderConfigID string   `json:"provider_config_id"`
 	Prompt           string   `json:"prompt"`
@@ -91,6 +94,7 @@ func (rt *TextStreamRouter) handleStream(w http.ResponseWriter, r *http.Request)
 	}
 
 	genReq := modelapp.GenerateRequest{
+		ProjectID: strings.TrimSpace(body.ProjectID), UserID: claims.UserID, NodeID: body.NodeID,
 		ServiceType:      "text",
 		ProviderConfigID: body.ProviderConfigID,
 		Model:            body.Model,
@@ -98,45 +102,51 @@ func (rt *TextStreamRouter) handleStream(w http.ResponseWriter, r *http.Request)
 		ReferenceImages:  body.ImageUrls,
 	}
 
-	// Reserve credits up-front so we can hard-block (402) BEFORE any work and
-	// before switching the response into SSE mode (after that we can't set a
-	// non-200 status). A stream that produces nothing is refunded below.
-	cost := rt.svc.ResolveGenerationCost(genReq)
-	creditScope := "personal"
-	if cost > 0 {
-		scope, rerr := rt.svc.ReserveCredits(r.Context(), claims.UserID, body.ProjectID, cost, "reserve: text stream node="+body.NodeID)
-		if rerr != nil {
-			if errors.Is(rerr, modelapp.ErrInsufficientCredits) {
-				httpx.WriteJSON(w, r, http.StatusPaymentRequired, map[string]string{"error": "积分不足，请充值或开通会员后重试"})
-				return
-			}
-			if errors.Is(rerr, modelapp.ErrInsufficientProjectCredits) {
-				httpx.WriteJSON(w, r, http.StatusPaymentRequired, map[string]string{"error": "项目积分不足，请联系画布管理员划转积分"})
-				return
-			}
-			if errors.Is(rerr, modelapp.ErrMemberQuotaExceeded) {
-				httpx.WriteJSON(w, r, http.StatusPaymentRequired, map[string]string{"error": "你的项目积分额度已用完，请联系画布管理员调整额度"})
-				return
-			}
-			if errors.Is(rerr, modelapp.ErrProjectCreditAccessDenied) {
-				httpx.WriteJSON(w, r, http.StatusForbidden, map[string]string{"error": "无权使用该协作项目的积分"})
-				return
-			}
-			httpx.WriteJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "Failed to reserve credits"})
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		httpx.WriteJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "当前连接不支持文字流"})
+		return
+	}
+	cost, err := rt.svc.QuoteGeneration(&genReq)
+	if err != nil {
+		httpx.WriteJSON(w, r, http.StatusBadRequest, map[string]string{"error": apperror.PublicMessage(err)})
+		return
+	}
+	budget := modelapp.TextStreamBudget()
+	charge := generationCharge(rt.svc, genReq, cost)
+	var receipt pgtype.UUID
+	if charge.Amount > 0 {
+		var uid pgtype.UUID
+		if rt.q == nil || uid.Scan(claims.UserID) != nil || !uid.Valid {
+			httpx.WriteJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "生成计费暂时不可用"})
 			return
 		}
-		creditScope = scope
+		receipt, err = rt.q.ReserveTextStream(r.Context(), uid, genReq.ProjectID, strings.TrimSpace(body.RequestID), charge, budget+2*time.Minute)
+		if errors.Is(err, sqlc.ErrStreamAlreadySubmitted) {
+			httpx.WriteJSON(w, r, http.StatusConflict, map[string]string{"error": "此文字生成请求已提交，请核对原请求，避免重复计费"})
+			return
+		}
+		if err != nil {
+			apiErr := generationSubmissionError(err)
+			httpx.WriteJSON(w, r, apiErr.GetStatus(), map[string]string{"error": apiErr.Error()})
+			return
+		}
 	}
 
-	// Panic safety: a panic in StreamText (or a delta callback) would otherwise
-	// skip the refund path below and leave the reserve stuck. Refund + log.
-	settled := false
+	// Default to a refund on an early disconnect, a failed initial write,
+	// or panic. A process crash is recovered by the expired-receipt sweeper.
+	refund, reason := true, "failed"
 	defer func() {
 		if rec := recover(); rec != nil {
-			if cost > 0 && !settled {
-				rt.svc.RefundCredits(context.Background(), claims.UserID, body.ProjectID, creditScope, cost, "refund: text stream panic node="+body.NodeID)
+			refund, reason = true, "panic"
+			log.Printf("[text-stream] recovered panic for node %s: %v", body.NodeID, rec)
+		}
+		if receipt.Valid {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := rt.q.SettleTextStream(ctx, receipt, refund, "refund: text stream "+reason+" "+receipt.String()); err != nil {
+				log.Printf("[credits] stream settlement deferred to reconciliation job=%s err=%v", receipt.String(), err)
 			}
-			log.Printf("[text-stream] recovered panic for user %s node %s: %v", claims.UserID, body.NodeID, rec)
 		}
 	}()
 
@@ -147,11 +157,8 @@ func (rt *TextStreamRouter) handleStream(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		return
-	}
-
+	streamCtx, cancelStream := context.WithTimeout(r.Context(), budget)
+	defer cancelStream()
 	var writeMu sync.Mutex
 	writeFrame := func(v any) error {
 		payload, merr := json.Marshal(v)
@@ -161,6 +168,7 @@ func (rt *TextStreamRouter) handleStream(w http.ResponseWriter, r *http.Request)
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		if _, werr := fmt.Fprintf(w, "data: %s\n\n", payload); werr != nil {
+			cancelStream()
 			return werr
 		}
 		flusher.Flush()
@@ -181,15 +189,16 @@ func (rt *TextStreamRouter) handleStream(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	streamCtx, cancelStream := context.WithCancel(r.Context())
-	defer cancelStream()
 	heartbeatDone := make(chan struct{})
+	heartbeatExited := make(chan struct{})
 	var stopHeartbeatOnce sync.Once
 	stopHeartbeat := func() {
 		stopHeartbeatOnce.Do(func() { close(heartbeatDone) })
+		<-heartbeatExited
 	}
 	defer stopHeartbeat()
 	go func() {
+		defer close(heartbeatExited)
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -211,22 +220,16 @@ func (rt *TextStreamRouter) handleStream(w http.ResponseWriter, r *http.Request)
 		return writeFrame(map[string]string{"type": "token", "content": delta})
 	})
 	stopHeartbeat()
-	settled = true
 	if serr != nil {
-		// 退款判定:
-		//  ① 客户端中断(浏览器 120s 超时 aborter.abort() / 断网 / 关页面):用户没
-		//     拿到可用结果、多半会「一段时间没返回就重发一条一样的」,若此处保留扣费
-		//     就会双扣。故只要是客户端取消,无论是否已产出部分 token,一律退款。
-		//  ② 真实的 provider/配置失败且零产出。
-		// 两者都退;只有「真实失败但已流出部分文本」才保留(用户确实拿到了内容)。
 		clientGone := r.Context().Err() != nil || streamCtx.Err() != nil || errors.Is(serr, context.Canceled) || errors.Is(serr, context.DeadlineExceeded)
-		if cost > 0 && (clientGone || strings.TrimSpace(full) == "") {
-			rt.svc.RefundCredits(context.Background(), claims.UserID, body.ProjectID, creditScope, cost, "refund: text stream "+refundReasonForStream(clientGone)+" node="+body.NodeID)
-		}
+		// Preserve the existing policy for a provider error after usable partial text.
+		refund = clientGone || strings.TrimSpace(full) == ""
+		reason = refundReasonForStream(clientGone)
 		_ = writeFrame(map[string]string{"type": "error", "message": apperror.PublicMessage(serr)})
 		return
 	}
-	_ = writeFrame(map[string]string{"type": "done", "content": full})
+	writeErr := writeFrame(map[string]string{"type": "done", "content": full})
+	refund = writeErr != nil || streamCtx.Err() != nil || strings.TrimSpace(full) == ""
 }
 
 func refundReasonForStream(clientGone bool) string {

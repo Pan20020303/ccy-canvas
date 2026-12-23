@@ -255,7 +255,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
   const snapToGrid = useStore((state) => state.snapToGrid);
   const preferences = useCanvasPreferences(state => state.values);
   const history = useStore((state) => state.history);
-  const saveCanvasToBackend = useStore((state) => state.saveCanvasToBackend);
   const activeBackendProjectId = useStore((state) => state.activeBackendProjectId);
   const readOnly = useActiveProjectReadOnly();
   const canvasHydrated = useStore((state) => state.canvasHydrated);
@@ -377,7 +376,6 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
   const [commentsOpen, setCommentsOpen] = useState(false);
   // 版本历史面板。
   const [versionsOpen, setVersionsOpen] = useState(false);
-  const reloadActiveCanvas = useStore((state) => state.reloadActiveCanvas);
   const { user } = useAuth();
   const backendProjects = useStore((state) => state.backendProjects);
   const activeProjectMeta = backendProjects.find((p) => p.id === activeBackendProjectId);
@@ -2452,8 +2450,8 @@ const InnerCanvas = ({ viewportKey }: { viewportKey: string | null }) => {
           projectId={activeBackendProjectId}
           language={language}
           onClose={() => setVersionsOpen(false)}
-          onFlushCanvas={async () => { await saveCanvasToBackend(); }}
-          onReloadCanvas={async () => { await reloadActiveCanvas(); }}
+          key={activeBackendProjectId}
+          readOnly={readOnly}
         />
       ) : null}
 

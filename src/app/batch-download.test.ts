@@ -118,3 +118,42 @@ it('retries a truncated range without charging partial bytes twice',async()=>{
  expect(data.length).toBe(mb+2);
  expect(data.slice(-3)).toEqual(new Uint8Array([7,9,9]));
 });
+
+it('recovers both a transient 503 and truncated first segment within the exact byte budget',async()=>{
+ const attempts=new Map<string,number>();
+ vi.mocked(fetch).mockImplementation(async url=>{
+  const id=String(url).split('/').pop()!;
+  const n=(attempts.get(id)??0)+1;
+  attempts.set(id,n);
+  if(id==='a.png'&&n===1)return new Response(null,{status:503});
+  return new Response(new Uint8Array(id==='b.png'&&n===1?[1]:[1,2]),{
+    status:206,headers:{'Content-Range':'bytes 0-1/2','Content-Type':'image/png'},
+  });
+ });
+ const result=await buildDownloadZip(['a','b','c'].map(id=>item(id)),{signal:new AbortController().signal,maxBytes:6,onProgress:()=>{}});
+ expect(result.failed).toEqual([]);
+ expect(Object.fromEntries(attempts)).toEqual({'a.png':2,'b.png':2,'c.png':1});
+ const zip=await JSZip.loadAsync(await result.blob!.arrayBuffer(),{checkCRC32:true});
+ expect(Object.keys(zip.files)).toHaveLength(3);
+});
+
+it('cancels during ZIP work without allocating an array for the entire file',async()=>{
+ const abort=new AbortController();
+ vi.mocked(fetch).mockImplementation(async()=>new Response(new Uint8Array(4*1024*1024)));
+ const read=vi.spyOn(Blob.prototype,'arrayBuffer');
+ try{
+  await expect(buildDownloadZip([item('a')],{signal:abort.signal,onProgress(p){
+   if(p.phase==='zip'&&p.percent>0&&p.percent<100)abort.abort();
+  }})).rejects.toMatchObject({name:'AbortError'});
+  expect(read).toHaveBeenCalledOnce();
+  expect((read.mock.contexts[0] as Blob).size).toBeLessThanOrEqual(256*1024);
+ }finally{read.mockRestore();}
+});
+
+it('limits repeated transient failures and does not retry a permanent failure',async()=>{
+ vi.mocked(fetch).mockImplementation(async url=>new Response(null,{status:String(url).includes('a.png')?503:403}));
+ const r=await buildDownloadZip([item('a'),item('b')],{signal:new AbortController().signal,onProgress:()=>{}});
+ expect(r.failed).toHaveLength(2);
+ expect(fetch).toHaveBeenCalledTimes(4);
+ expect(r.blob).toBeNull();
+});
