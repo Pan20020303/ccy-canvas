@@ -1,0 +1,6 @@
+@layer theme, base, xyflow, components, utilities;
+
+@import './fonts.css';
+@import './tailwind.css';
+@import './theme.css';
+@import './globals.css';

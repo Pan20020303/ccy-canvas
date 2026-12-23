@@ -1,0 +1,47 @@
+name: containers
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile.*'
+      - '.dockerignore'
+      - '.github/workflows/images.yml'
+      - '.github/scripts/check-provider.mjs'
+      - 'backend/scripts/provider_ts_runner.mjs'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'package*.json'
+      - 'deploy/nginx-web.conf'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: containers-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --pull -f Dockerfile.${{ matrix.target }} -t canvas:${{ matrix.target }} .
+      - name: Check isolated TypeScript provider runtime
+        if: matrix.target == 'api'
+        run: |
+          docker run --rm --network none -i canvas:api node --input-type=module < .github/scripts/check-provider.mjs
+      - name: Serve the frontend without external network access
+        if: matrix.target == 'web'
+        run: |
+          id=$(docker run --rm --network none -d canvas:web)
+          trap 'docker stop "$id" || true' EXIT
+          for attempt in {1..15}; do
+            if docker exec "$id" wget -q -O /dev/null http://127.0.0.1/; then exit 0; fi
+            sleep 1
+          done
+          docker logs "$id"
+          exit 1
