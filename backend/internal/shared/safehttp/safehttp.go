@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -45,6 +46,7 @@ func IPBlocked(ip net.IP) bool {
 	}
 	// Never legitimate, regardless of the LAN escape hatch.
 	if ip.IsUnspecified() ||
+		ip.Equal(net.ParseIP("100.100.100.200")) ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast() ||
@@ -89,11 +91,31 @@ func ValidatePublicURL(raw string) error {
 // Client returns an *http.Client whose dialer connects only to allowed public
 // IPs and whose redirect handler re-validates every hop.
 func Client(timeout time.Duration) *http.Client {
+	return clientForOwnedHost(timeout, "")
+}
+
+// ClientForOwnedCloudURL is only for a URL returned by the configured asset
+// store's signer, never an arbitrary user-supplied cloud URL. COS/OSS public
+// names can resolve to VPC addresses from a cloud VM. Permit that exact signed
+// HTTPS origin while retaining the normal policy for every other address.
+func ClientForOwnedCloudURL(timeout time.Duration, signedURL string) *http.Client {
+	u, err := url.Parse(signedURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" && u.Port() != "443" {
+		return Client(timeout)
+	}
+	host := strings.ToLower(u.Hostname())
+	if !strings.HasSuffix(host, ".myqcloud.com") && !strings.HasSuffix(host, ".aliyuncs.com") {
+		return Client(timeout)
+	}
+	return clientForOwnedHost(timeout, host)
+}
+
+func clientForOwnedHost(timeout time.Duration, ownedHost string) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			DialContext: guardedDialContext(dialer),
+			DialContext: guardedDialContextForHost(dialer, ownedHost),
 			// Some upstreams (notably Tencent COS) intermittently reset a reused
 			// keep-alive connection, surfacing as a sporadic "EOF" on the next
 			// request. This is a one-shot fetch-and-stream proxy, not a hot
@@ -108,6 +130,9 @@ func Client(timeout time.Duration) *http.Client {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
+			if ownedHost != "" && (req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Hostname(), ownedHost) || req.URL.Port() != "" && req.URL.Port() != "443" || req.URL.User != nil) {
+				return errors.New("owned storage redirect changed its HTTPS origin")
+			}
 			return ValidatePublicURL(req.URL.String())
 		},
 	}
@@ -117,6 +142,22 @@ func Client(timeout time.Duration) *http.Client {
 // directly, so the IP that is validated is exactly the IP that is connected to
 // (closing the DNS-rebinding window between check and connect).
 func guardedDialContext(d *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return guardedDialContextForHost(d, "")
+}
+
+func blockedForOwnedHost(ip net.IP, host, port, ownedHost string) bool {
+	if ownedHost == "" || !strings.EqualFold(host, ownedHost) || port != "443" {
+		return IPBlocked(ip)
+	}
+	// Even trusted storage must never reach loopback, metadata, link-local,
+	// multicast or unspecified endpoints. TLS hostname verification stays on.
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.Equal(net.ParseIP("100.100.100.200")) {
+		return true
+	}
+	return false
+}
+
+func guardedDialContextForHost(d *net.Dialer, ownedHost string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -128,7 +169,7 @@ func guardedDialContext(d *net.Dialer) func(ctx context.Context, network, addr s
 		}
 		var lastErr error
 		for _, ipa := range ips {
-			if IPBlocked(ipa.IP) {
+			if blockedForOwnedHost(ipa.IP, host, port, ownedHost) {
 				lastErr = fmt.Errorf("%w: %s", ErrBlockedTarget, ipa.IP)
 				continue
 			}

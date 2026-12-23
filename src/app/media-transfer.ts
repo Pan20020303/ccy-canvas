@@ -26,6 +26,7 @@ export async function fetchMediaBlob(url: string, progress: (loaded: number, tot
       if (!response.ok) {
         await response.body?.cancel();
         const sourceStatus = Number(response.headers.get('x-media-source-status'));
+        if (sourceStatus === 400) throw new Error('素材地址无法访问（HTTP 400），请联系管理员检查存储配置。');
         if ([403, 451].includes(sourceStatus)) throw new Error(`云存储拒绝访问此文件（HTTP ${sourceStatus}），请检查存储账号状态或文件权限。`);
         if ([404, 410].includes(sourceStatus)) throw new Error('原文件已不存在');
         if (response.status === 401 || response.status === 403) throw new Error('登录已过期或没有下载权限，请刷新页面后重试');

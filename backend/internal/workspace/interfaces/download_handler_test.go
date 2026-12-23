@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 
 	"ccy-canvas/backend/internal/platform/session"
@@ -97,6 +98,30 @@ func TestDownloadLinksRequireAuthenticationAndRejectPrivateTargets(t *testing.T)
 		if response.Code != http.StatusBadRequest || response.Header().Get("Cache-Control") != "private, no-store" {
 			t.Fatalf("private target was not refused: status=%d", response.Code)
 		}
+	}
+}
+
+func TestUnownedPrivateMediaFailsWithoutAProxyRetry(t *testing.T) {
+	t.Setenv("CCY_ALLOW_INTERNAL_FETCH", "0")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unowned private target was contacted")
+	}))
+	defer server.Close()
+	if result := inspectDownloadSource(context.Background(), server.URL+"/image.png"); result.SourceStatus != http.StatusBadRequest || result.URL != "" {
+		t.Fatal("blocked address was not reported as a permanent configuration failure")
+	}
+	manager := session.NewManager("01234567890123456789012345678901", false)
+	cookie, err := manager.NewCookie("download-test-user", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := strings.Replace(server.URL, "127.0.0.1", "localhost", 1) + "/image.png"
+	request := httptest.NewRequest(http.MethodGet, "/api/app/proxy-media?url="+url.QueryEscape(target), nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	proxyMediaHandler(manager, nil)(response, request)
+	if response.Code != http.StatusBadRequest || response.Header().Get("X-Media-Source-Status") != "400" {
+		t.Fatal("blocked private address was disguised as a retryable backend failure")
 	}
 }
 
