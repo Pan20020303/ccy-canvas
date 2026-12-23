@@ -131,7 +131,7 @@ func clientForOwnedHost(timeout time.Duration, ownedHost string) *http.Client {
 				return errors.New("stopped after 10 redirects")
 			}
 			if ownedHost != "" && (req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Hostname(), ownedHost) || req.URL.Port() != "" && req.URL.Port() != "443" || req.URL.User != nil) {
-				return errors.New("owned storage redirect changed its HTTPS origin")
+				return fmt.Errorf("%w: owned storage redirect changed its HTTPS origin", ErrBlockedTarget)
 			}
 			return ValidatePublicURL(req.URL.String())
 		},

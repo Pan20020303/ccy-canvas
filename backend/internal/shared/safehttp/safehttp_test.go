@@ -1,6 +1,7 @@
 package safehttp
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,8 +52,8 @@ func TestOwnedCloudRedirectCannotChangeItsTLSOrigin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := client.CheckRedirect(&http.Request{URL: target}, nil); err == nil {
-			t.Fatal("owned storage followed a redirect outside its TLS origin")
+		if err := client.CheckRedirect(&http.Request{URL: target}, nil); !errors.Is(err, ErrBlockedTarget) {
+			t.Fatal("owned storage redirect did not return a permanent policy failure")
 		}
 	}
 	target, _ := url.Parse("https://owned.cos.ap-beijing.myqcloud.com/other")
