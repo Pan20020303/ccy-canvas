@@ -346,6 +346,11 @@ func proxyMediaHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
 				http.Error(w, "Requested range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusUnavailableForLegalReasons {
+				w.Header().Set("X-Media-Source-Status", strconv.Itoa(resp.StatusCode))
+				http.Error(w, "Upstream media unavailable", resp.StatusCode)
+				return
+			}
 			http.Error(w, fmt.Sprintf("Upstream returned HTTP %d", resp.StatusCode), http.StatusBadGateway)
 			return
 		}

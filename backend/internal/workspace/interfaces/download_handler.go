@@ -1,8 +1,11 @@
 package interfaces
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"ccy-canvas/backend/internal/platform/assetstore"
@@ -10,6 +13,48 @@ import (
 	"ccy-canvas/backend/internal/shared/httpx"
 	"ccy-canvas/backend/internal/shared/safehttp"
 )
+
+type downloadLinkData struct {
+	URL          string `json:"url"`
+	SourceStatus int    `json:"source_status,omitempty"`
+}
+
+// A valid signature does not establish that an object exists or its storage
+// account is enabled. Probe a bounded range before handing control to a native
+// browser download, where the application can no longer report upstream errors.
+func inspectDownloadSource(ctx context.Context, signed string) downloadLinkData {
+	if signed == "" {
+		return downloadLinkData{}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, signed, nil)
+	if err != nil {
+		return downloadLinkData{}
+	}
+	request.Header.Set("Range", "bytes=0-511")
+	request.Header.Set("User-Agent", "Mozilla/5.0 (compatible; CCYCanvasProxy/1.0)")
+	response, err := safehttp.Client(3 * time.Second).Do(request)
+	if err != nil {
+		return downloadLinkData{}
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusUnavailableForLegalReasons:
+		return downloadLinkData{SourceStatus: response.StatusCode}
+	case http.StatusOK, http.StatusPartialContent:
+		contentType := response.Header.Get("Content-Type")
+		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") && !strings.HasPrefix(contentType, "audio/") {
+			contentType = sniffMediaType(signed)
+			if contentType == "" {
+				prefix, _ := io.ReadAll(io.LimitReader(response.Body, 512))
+				contentType = http.DetectContentType(prefix)
+			}
+		}
+		if strings.HasPrefix(contentType, "image/") || strings.HasPrefix(contentType, "video/") || strings.HasPrefix(contentType, "audio/") {
+			return downloadLinkData{URL: signed}
+		}
+	}
+	return downloadLinkData{}
+}
 
 func downloadLinkHandler(sm session.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +84,6 @@ func downloadLinkHandler(sm session.Manager) http.HandlerFunc {
 				signed = "" // legacy HTTP stores retain the secure application proxy
 			}
 		}
-		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"url": signed})
+		httpx.WriteJSON(w, r, http.StatusOK, inspectDownloadSource(r.Context(), signed))
 	}
 }

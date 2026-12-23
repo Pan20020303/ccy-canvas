@@ -1,6 +1,7 @@
 package interfaces
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -8,6 +9,71 @@ import (
 
 	"ccy-canvas/backend/internal/platform/session"
 )
+
+func TestDownloadProbeOnlyOffersReadableMedia(t *testing.T) {
+	t.Setenv("CCY_ALLOW_INTERNAL_FETCH", "1")
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusUnavailableForLegalReasons, http.StatusServiceUnavailable, http.StatusPartialContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.Header.Get("Range") != "bytes=0-511" {
+					t.Error("probe must only read a bounded range")
+				}
+				w.Header().Set("Content-Type", "image/png")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("media bytes"))
+			}))
+			defer server.Close()
+			result := inspectDownloadSource(context.Background(), server.URL+"/image.png")
+			if status == http.StatusPartialContent {
+				if result.URL == "" || result.SourceStatus != 0 {
+					t.Fatal("readable media did not receive a download link")
+				}
+			} else if status == http.StatusServiceUnavailable {
+				if result.URL != "" || result.SourceStatus != 0 {
+					t.Fatal("transient failure should retain the proxy fallback")
+				}
+			} else if result.URL != "" || result.SourceStatus != status {
+				t.Fatal("permanent storage failure produced a download link or lost its cause")
+			}
+		})
+	}
+}
+
+func TestDownloadProbeDoesNotOfferAnHTMLDocument(t *testing.T) {
+	t.Setenv("CCY_ALLOW_INTERNAL_FETCH", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html><h1>storage failure</h1>"))
+	}))
+	defer server.Close()
+	if result := inspectDownloadSource(context.Background(), server.URL+"/error"); result.URL != "" {
+		t.Fatal("HTML error page was offered as a native media download")
+	}
+}
+
+func TestProxyPreservesPermanentSourceFailureWithoutRetrying(t *testing.T) {
+	t.Setenv("CCY_ALLOW_INTERNAL_FETCH", "1")
+	manager := session.NewManager("01234567890123456789012345678901", false)
+	cookie, err := manager.NewCookie("download-test-user", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusUnavailableForLegalReasons} {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(status)
+		}))
+		request := httptest.NewRequest(http.MethodGet, "/api/app/proxy-media?url="+url.QueryEscape(server.URL+"/image.png"), nil)
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		proxyMediaHandler(manager, nil)(response, request)
+		server.Close()
+		if response.Code != status || response.Header().Get("X-Media-Source-Status") == "" || calls != 1 {
+			t.Fatalf("permanent source failure hidden or retried: status=%d calls=%d", response.Code, calls)
+		}
+	}
+}
 
 func TestDownloadLinksRequireAuthenticationAndRejectPrivateTargets(t *testing.T) {
 	manager := session.NewManager("01234567890123456789012345678901", false)
