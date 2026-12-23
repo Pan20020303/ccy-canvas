@@ -34,7 +34,16 @@ export function resolveBackendAssetUrl(url?: string | null, apiBaseUrl?: string 
     return url;
   }
 
-  return new URL(url, apiBaseUrl).toString();
+  try {
+    const origin = typeof window === 'undefined' ? undefined : window.location?.origin;
+    const base = /^https?:\/\//i.test(apiBaseUrl) ? apiBaseUrl
+      : origin && origin !== 'null' ? new URL(apiBaseUrl, origin).toString() : null;
+    return base ? new URL(url, base).toString() : url;
+  } catch {
+    // A URL normalizer must not turn a successful upload into three duplicate
+    // uploads merely because a same-origin API prefix is not an absolute URL.
+    return url;
+  }
 }
 
 export function isPublicHttpAssetUrl(url?: string | null): boolean {
@@ -104,7 +113,9 @@ export function isProxyMediaUrl(url?: string | null): boolean {
     return false;
   }
   try {
-    return new URL(url, "http://localhost").pathname === PROXY_MEDIA_PATH;
+    const pathname = new URL(url, "http://localhost").pathname;
+    const prefix = new URL(apiBaseUrlPrefix() || '/', 'http://localhost').pathname.replace(/\/+$/, '');
+    return pathname === PROXY_MEDIA_PATH || pathname === prefix + PROXY_MEDIA_PATH;
   } catch {
     return false;
   }

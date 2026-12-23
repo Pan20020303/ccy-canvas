@@ -9,6 +9,7 @@ import {
   resolveBackendAssetUrl,
   setReferencePayloadValue,
   toRenderableMediaUrl,
+  extractOriginalMediaUrl,
   localMediaThumbnailWidth,
   isLocalMediaThumbnailUrl,
 } from "./reference-media";
@@ -68,6 +69,30 @@ describe("reference media helpers", () => {
     expect(resolveBackendAssetUrl("/uploads/2026-06/example.png", "http://127.0.0.1:8080")).toBe(
       "http://127.0.0.1:8080/uploads/2026-06/example.png",
     );
+  });
+
+  it('resolves same-origin API prefixes without losing uploaded media or provider references', () => {
+    vi.stubGlobal('window', { location: { origin: 'https://canvas.example' } });
+    try {
+      expect(resolveBackendAssetUrl('/uploads/photo.png', '/ccyapi')).toBe('https://canvas.example/uploads/photo.png');
+      expect(resolveBackendAssetUrl('/uploads/photo.png?token=fixture', '/ccyapi/')).toBe('https://canvas.example/uploads/photo.png?token=fixture');
+      expect(resolveBackendAssetUrl('https://bucket.example/photo.png', '/ccyapi')).toBe('https://bucket.example/photo.png');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps relative assets usable when no browser origin exists', () => {
+    expect(resolveBackendAssetUrl('/uploads/photo.png', '/ccyapi')).toBe('/uploads/photo.png');
+  });
+
+  it('unwraps media proxy URLs under the deployed API prefix', () => {
+    vi.stubEnv('VITE_API_BASE_URL', '/ccyapi');
+    const source = 'https://bucket.example/photo.png';
+    try {
+      const proxy = toRenderableMediaUrl(source, { thumbWidth: 720 });
+      expect(proxy).toContain('/ccyapi/api/app/proxy-media?');
+      expect(extractOriginalMediaUrl(proxy)).toBe(source);
+      expect(toRenderableMediaUrl(proxy)).toBe(`/ccyapi/api/app/proxy-media?url=${encodeURIComponent(source)}`);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("returns an empty string when asset url is missing", () => {
