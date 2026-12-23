@@ -24,7 +24,7 @@ import (
 // Cached objects are our own assets, keyed by their STABLE public URL (not the
 // short-lived presigned URL), and their keys are content-addressed uuids that
 // never change — so entries need no invalidation, only size-based eviction
-// (LRU by mtime). Range/seek is served from the cached file via
+// (LRU by sidecar mtime). Range/seek is served from the cached file via
 // http.ServeContent.
 type mediaCache struct {
 	dir     string
@@ -90,7 +90,9 @@ func (c *mediaCache) lookup(key string) (bodyPath, contentType string, ok bool) 
 		return "", "", false
 	}
 	now := time.Now()
-	_ = os.Chtimes(body, now, now) // bump for LRU (best-effort)
+	// Keep the immutable body's modification time stable for If-Range. A hit
+	// updates only the sidecar's LRU clock, not the HTTP content validator.
+	_ = os.Chtimes(meta, now, now)
 	return body, strings.TrimSpace(string(ct)), true
 }
 
@@ -197,7 +199,11 @@ func (c *mediaCache) evictIfNeeded() {
 			continue
 		}
 		total += info.Size()
-		files = append(files, ent{filepath.Join(c.dir, name), info.Size(), info.ModTime().UnixNano()})
+		used := info.ModTime()
+		if meta, err := os.Stat(filepath.Join(c.dir, name+".ct")); err == nil && meta.ModTime().After(used) {
+			used = meta.ModTime()
+		}
+		files = append(files, ent{filepath.Join(c.dir, name), info.Size(), used.UnixNano()})
 	}
 	if total <= c.maxSize {
 		return
@@ -234,6 +240,7 @@ func serveCachedFile(w http.ResponseWriter, r *http.Request, path, contentType s
 		w.Header().Set("Content-Disposition", "attachment")
 	}
 	w.Header().Set("Cache-Control", cacheControlOwnObject)
+	w.Header().Set("ETag", `"`+filepath.Base(path)+"-"+strconv.FormatInt(fi.Size(), 16)+"-"+strconv.FormatInt(fi.ModTime().UnixNano(), 16)+`"`)
 	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
 }
 
