@@ -35,7 +35,7 @@ const maxProxyAVSize = 2 * 1024 * 1024 * 1024 // 2 GB for seekable video/audio
 func RegisterUploadRoutes(r chi.Router, sm session.Manager) {
 	cache := newMediaCache() // nil unless MEDIA_CACHE_DIR is set (opt-in)
 	r.Get("/api/app/proxy-media", proxyMediaHandler(sm, cache))
-	r.Get("/api/app/download-link", downloadLinkHandler(sm))
+	r.Get("/api/app/download-link", downloadLinkHandler(sm, cache))
 	r.Get("/api/app/media-thumbnail", localMediaThumbnailHandler(sm, cache))
 	r.Post("/api/app/upload", func(w http.ResponseWriter, r *http.Request) {
 		// Auth check.

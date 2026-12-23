@@ -2,9 +2,11 @@ package interfaces
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"testing"
 
 	"ccy-canvas/backend/internal/platform/session"
@@ -77,7 +79,7 @@ func TestProxyPreservesPermanentSourceFailureWithoutRetrying(t *testing.T) {
 
 func TestDownloadLinksRequireAuthenticationAndRejectPrivateTargets(t *testing.T) {
 	manager := session.NewManager("01234567890123456789012345678901", false)
-	handler := downloadLinkHandler(manager)
+	handler := downloadLinkHandler(manager, nil)
 	response := httptest.NewRecorder()
 	handler(response, httptest.NewRequest(http.MethodGet, "/api/app/download-link?url=https://example.com/video.mp4", nil))
 	if response.Code != http.StatusUnauthorized || response.Header().Get("Location") != "" {
@@ -95,5 +97,38 @@ func TestDownloadLinksRequireAuthenticationAndRejectPrivateTargets(t *testing.T)
 		if response.Code != http.StatusBadRequest || response.Header().Get("Cache-Control") != "private, no-store" {
 			t.Fatalf("private target was not refused: status=%d", response.Code)
 		}
+	}
+}
+
+func TestDownloadKeepsCachedOriginalAvailableWhenCloudIsBlocked(t *testing.T) {
+	manager := session.NewManager("01234567890123456789012345678901", false)
+	cookie, err := manager.NewCookie("download-test-user", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := &mediaCache{dir: t.TempDir(), maxSize: 1024}
+	target := "https://bucket.example/old.png"
+	body, meta := cache.paths(target)
+	if err := os.WriteFile(body, []byte("original cached bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(meta, []byte("image/png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probes := 0
+	handler := downloadLinkHandlerWithProbe(manager, cache, func(context.Context, string) downloadLinkData {
+		probes++
+		return downloadLinkData{SourceStatus: http.StatusUnavailableForLegalReasons}
+	})
+	request := httptest.NewRequest(http.MethodGet, "/api/app/download-link?url="+url.QueryEscape(target), nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	handler(response, request)
+	var result struct { Data downloadLinkData `json:"data"` }
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != 200 || probes != 0 || result.Data.URL != "" || result.Data.SourceStatus != 0 {
+		t.Fatal("upstream outage prevented a cached original from using the proxy")
 	}
 }

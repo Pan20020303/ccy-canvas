@@ -56,7 +56,11 @@ func inspectDownloadSource(ctx context.Context, signed string) downloadLinkData 
 	return downloadLinkData{}
 }
 
-func downloadLinkHandler(sm session.Manager) http.HandlerFunc {
+func downloadLinkHandler(sm session.Manager, cache *mediaCache) http.HandlerFunc {
+	return downloadLinkHandlerWithProbe(sm, cache, inspectDownloadSource)
+}
+
+func downloadLinkHandlerWithProbe(sm session.Manager, cache *mediaCache, probe func(context.Context, string) downloadLinkData) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		cookie, err := r.Cookie(session.CookieName)
@@ -73,6 +77,15 @@ func downloadLinkHandler(sm session.Manager) http.HandlerFunc {
 			http.Error(w, "Invalid download parameters", http.StatusBadRequest)
 			return
 		}
+		// A verified full local copy can remain readable after its cloud account
+		// becomes unavailable. Preserve that download through the existing proxy
+		// instead of rejecting it based only on the remote object's state.
+		if cache != nil {
+			if _, _, ok := cache.lookup(target); ok {
+				httpx.WriteJSON(w, r, http.StatusOK, downloadLinkData{})
+				return
+			}
+		}
 		signed, err := assetstore.PresignDownload(r.Context(), target, filename, 15*time.Minute)
 		if err != nil {
 			http.Error(w, "Direct download unavailable", http.StatusBadGateway)
@@ -84,6 +97,6 @@ func downloadLinkHandler(sm session.Manager) http.HandlerFunc {
 				signed = "" // legacy HTTP stores retain the secure application proxy
 			}
 		}
-		httpx.WriteJSON(w, r, http.StatusOK, inspectDownloadSource(r.Context(), signed))
+		httpx.WriteJSON(w, r, http.StatusOK, probe(r.Context(), signed))
 	}
 }
